@@ -105,11 +105,11 @@ def audio_set_default(kind, name):
 
 
 def safe_path(raw: str) -> str:
-    # Jail everything inside HOME.
+    # Jail everything inside HOME: absolute paths are checked as-is,
+    # relative paths resolve under HOME.
     base = os.path.realpath(HOME)
-    target = os.path.realpath(os.path.join(base, raw.lstrip("/") if raw.startswith("/") else raw) if not raw.startswith(base) else raw)
-    if raw.startswith("/"):
-        target = os.path.realpath(raw)
+    candidate = raw if os.path.isabs(raw) else os.path.join(base, raw)
+    target = os.path.realpath(candidate)
     if target != base and not target.startswith(base + os.sep):
         raise ValueError("outside home")
     return target
@@ -226,7 +226,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def send_raw(self, body, content_type, status=200):
         self.send_response(status)
@@ -234,10 +235,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def do_OPTIONS(self):
         self.send_json({})
+
+    def do_HEAD(self):
+        self.do_GET()
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -318,11 +323,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "empty body"}, 400)
         if length > MAX_UPLOAD_BYTES:
             return self.send_json({"error": "file too large (1GB max)"}, 413)
-        parts = [p for p in dest.split("/") if p not in ("", ".", "..")]
-        if not parts:
-            return self.send_json({"error": "invalid path"}, 400)
         try:
-            target = safe_path("/" + "/".join(parts))
+            # safe_path resolves relative paths under HOME and rejects
+            # anything escaping it (never silently strip ".." segments).
+            target = safe_path(dest)
+            if target == os.path.realpath(HOME):
+                raise ValueError("invalid path")
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with open(target, "wb") as f:
                 remaining = length
@@ -340,7 +346,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self.send_json({"error": "invalid Content-Length"}, 400)
+        if length < 0:
+            return self.send_json({"error": "invalid Content-Length"}, 400)
         if parsed.path == "/api/upload":
             return self.handle_upload(parsed, length)
         if length > MAX_IMAGE_BYTES + 1024:

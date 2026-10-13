@@ -74,6 +74,19 @@ def vnc_frame_dropped(mode: str, opcode: int, payload: bytes) -> bool:
     """True if a client->server WS frame must not reach upstream."""
     return mode == "view" and opcode == 0x2 and bool(payload) and payload[0] in VNC_INPUT_TYPES
 
+
+def client_frame_dropped(mode: str, opcode: int, payload: bytes) -> bool:
+    """Fail-closed relay filter for view shares.
+
+    Legit noVNC sends RFB only as single unfragmented binary frames, so a
+    text (0x1) or continuation (0x0) frame in view mode can only be an
+    attempt to smuggle VNC input past vnc_frame_dropped (which inspects
+    binary frames only). Drop those frame kinds outright in view mode.
+    """
+    if mode == "view" and opcode in (0x0, 0x1):
+        return True
+    return vnc_frame_dropped(mode, opcode, payload)
+
 log = print
 
 
@@ -103,7 +116,8 @@ def send_json(handler, obj, status=200, headers=None):
     for k, v in (headers or {}).items():
         handler.send_header(k, v)
     handler.end_headers()
-    handler.wfile.write(body)
+    if handler.command != "HEAD":
+        handler.wfile.write(body)
 
 
 def read_json(handler, limit=65536):
@@ -467,7 +481,12 @@ def proxy_http(handler, username, mode, port, upath):
     if mode == "view":
         if handler.command not in ("GET", "HEAD", "OPTIONS"):
             return send_json(handler, {"error": "view-only share"}, 403)
-    length = int(handler.headers.get("Content-Length") or 0)
+    try:
+        length = int(handler.headers.get("Content-Length") or 0)
+    except ValueError:
+        return send_json(handler, {"error": "invalid Content-Length"}, 400)
+    if length < 0:
+        return send_json(handler, {"error": "invalid Content-Length"}, 400)
     if length > 1024 * 1024 * 1024 + 65536:
         return send_json(handler, {"error": "body too large"}, 413)
     try:
@@ -662,6 +681,8 @@ def proxy_ws(handler, username, mode, port, upath):
                     except Exception:
                         pass
                     break
+                if opcode in (0x0, 0x1) and client_frame_dropped(mode, opcode, payload):
+                    continue  # view-only: text/continuation can smuggle input
                 if opcode == 0x1:
                     # text frames pass through (rare on these sockets)
                     try:
@@ -676,7 +697,7 @@ def proxy_ws(handler, username, mode, port, upath):
                         break
                     continue
                 # binary data frame
-                if vnc_frame_dropped(mode, opcode, payload):
+                if client_frame_dropped(mode, opcode, payload):
                     continue  # enforce view-only: drop input
                 try:
                     up.sendall(raw)
@@ -1098,6 +1119,12 @@ class Handler(BaseHTTPRequestHandler):
         return self.do_GET()
 
     def do_PUT(self):
+        return self.do_GET()
+
+    def do_HEAD(self):
+        return self.do_GET()
+
+    def do_OPTIONS(self):
         return self.do_GET()
 
 

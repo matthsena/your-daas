@@ -40,6 +40,9 @@ jobs:
           print("vnc filter: all pass")
           EOF
 
+      - name: Regression tests (proxy methods, upload jail, view filter)
+        run: python3 -m unittest discover -s tests -v
+
       - name: Build computer image
         run: docker build -t yourdaas/computer:ci ./computer
 
