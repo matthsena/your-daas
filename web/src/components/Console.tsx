@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  createInvite,
   createShare,
   createSnapshot,
   ensureDesktop,
   fmtSize,
   fmtTime,
   listAudit,
+  listInvites,
   listShares,
   listSnapshots,
   resetDesktop,
@@ -14,6 +16,7 @@ import {
   revokeShare,
   suspendDesktop,
   type AuditRow,
+  type Invite,
   type Me,
   type Share,
   type Snapshot,
@@ -37,11 +40,16 @@ export function Console({ me, onChanged, onResumed }: {
   const [snaps, setSnaps] = useState<Snapshot[]>([]);
   const [shares, setShares] = useState<Share[]>([]);
   const [audit, setAudit] = useState<AuditRow[]>([]);
+  const [invites, setInvites] = useState<Invite[]>([]);
+  const [inviteRequired, setInviteRequired] = useState(false);
   const [note, setNote] = useState("");
   const [shareMode, setShareMode] = useState("view");
   const [shareTtl, setShareTtl] = useState("24");
   const [shareNote, setShareNote] = useState("");
-  const [msg, setMsg] = useState<string | null>(null);
+  // Kind is explicit: guessing "error" from the text misfiled server
+  // errors such as "too many attempts" as success.
+  const [msg, setMsg] = useState<{ text: string; error: boolean } | null>(null);
+  const isAdmin = me.user.is_admin;
   const [confirmReset, setConfirmReset] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -51,10 +59,17 @@ export function Console({ me, onChanged, onResumed }: {
       setSnaps(s1);
       setShares(s2);
       setAudit(s3);
+      if (isAdmin) {
+        const inv = await listInvites().catch(() => null);
+        if (inv) {
+          setInvites(inv.invites);
+          setInviteRequired(inv.required);
+        }
+      }
     } catch {
       /* control hiccup: keep stale view */
     }
-  }, []);
+  }, [isAdmin]);
 
   useEffect(() => {
     setStatus(me);
@@ -66,10 +81,10 @@ export function Console({ me, onChanged, onResumed }: {
     setBusy(true);
     try {
       await fn();
-      if (ok) setMsg(ok);
+      if (ok) setMsg({ text: ok, error: false });
       onChanged();
     } catch (e) {
-      setMsg(e instanceof Error ? e.message : "failed");
+      setMsg({ text: e instanceof Error ? e.message : "failed", error: true });
     } finally {
       setBusy(false);
       void refresh();
@@ -80,7 +95,7 @@ export function Console({ me, onChanged, onResumed }: {
 
   return (
     <div className="console">
-      {msg && <p className={msg.startsWith("http") || msg.includes("fail") ? "error" : "ok"}>{msg}</p>}
+      {msg && <p className={msg.error ? "error" : "ok"}>{msg.text}</p>}
 
       <section>
         <h3>Desktop</h3>
@@ -89,6 +104,12 @@ export function Console({ me, onChanged, onResumed }: {
           {suspended && <span className="badge"> suspended — resume to continue</span>}
         </p>
         <p className="muted">Auto-suspends after {status.idle_minutes} min without input.</p>
+        {status.net_quota_mb > 0 && (
+          <p className="muted">
+            Bandwidth: {fmtSize(status.net_used_bytes)} of {status.net_quota_mb} MB
+            (desktop pauses at the cap; resume resets the cycle)
+          </p>
+        )}
         <div className="row">
           {suspended ? (
             <button
@@ -184,7 +205,7 @@ export function Console({ me, onChanged, onResumed }: {
               setShareNote("");
               const url = `${window.location.origin}${window.location.pathname}#/s/${out.token}`;
               const ok = await copyText(url);
-              setMsg(ok ? `Link copied: ${url}` : `Link (copy manually): ${url}`);
+              setMsg({ text: ok ? `Link copied: ${url}` : `Link (copy manually): ${url}`, error: false });
             })}
           >
             Create link
@@ -206,6 +227,38 @@ export function Console({ me, onChanged, onResumed }: {
           {shares.length === 0 && <li className="muted">No links yet.</li>}
         </ul>
       </section>
+
+      {isAdmin && (
+        <section>
+          <h3>Invites</h3>
+          <p className="muted">
+            {inviteRequired
+              ? "Registration requires a single-use invite code."
+              : "Registration is open; enable REQUIRE_INVITE=1 to gate it with these codes."}
+          </p>
+          <div className="row">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void run(async () => {
+                const out = await createInvite();
+                const ok = await copyText(out.code);
+                setMsg({ text: ok ? `Invite copied: ${out.code}` : `Invite (copy manually): ${out.code}`, error: false });
+              })}
+            >
+              New invite
+            </button>
+          </div>
+          <ul className="list">
+            {invites.map((i) => (
+              <li key={i.code}>
+                <span>{i.code} · {i.used_by ? `used by #${i.used_by}` : "available"}</span>
+              </li>
+            ))}
+            {invites.length === 0 && <li className="muted">No invites yet.</li>}
+          </ul>
+        </section>
+      )}
 
       <section>
         <h3>Activity</h3>

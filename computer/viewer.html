@@ -257,41 +257,67 @@
           pasteSeenAt = Date.now();
           const files = event.clipboardData?.files;
           if (files && files.length) {
-            for (const file of files) {
-              if (!file.type.startsWith("image/")) continue;
+            const list = [...files];
+            const image = list.find((f) => f.type.startsWith("image/"));
+            const regular = list.filter((f) => !f.type.startsWith("image/"));
+            if (regular.length) {
               event.preventDefault();
               event.stopPropagation();
+              // File clipboard (host -> Linux): save onto the remote
+              // Desktop through the file API. Browsers cannot receive
+              // arbitrary files back the other way, so Linux -> host
+              // stays text/image plus the Files download panel.
               void (async () => {
                 await apiReady;
-                const png = await toPng(file);
-                if (!png) {
-                  show("could not read image");
-                  return;
-                }
-                if (png.size > 5 * 1024 * 1024) {
-                  show("image too large (5MB max)");
-                  return;
-                }
-                try {
-                  const up = await fetch(apiUrl(`/api/clipboard/image`), {
-                    method: "POST",
-                    headers: { "Content-Type": "image/png" },
-                    body: png,
-                  });
-                  if (!up.ok) {
-                    show("could not send image");
-                    return;
+                let saved = 0;
+                for (const file of regular) {
+                  const name = file.name.split(/[\\/]/).pop() || "pasted-file";
+                  try {
+                    const up = await fetch(
+                      apiUrl(`/api/upload?path=${encodeURIComponent(`/home/user/Desktop/${name}`)}`),
+                      { method: "POST", body: file },
+                    );
+                    if (up.ok) saved += 1;
+                  } catch {
+                    /* counted below */
                   }
-                  lastSentImgHash = await sha1hex(await png.arrayBuffer());
-                  show("image sent to Linux");
-                  sendRemotePaste();
-                } catch {
-                  show("could not send image");
                 }
+                show(saved
+                  ? `saved ${saved} file(s) to the Linux Desktop`
+                  : "could not save files");
               })();
-              return;
             }
-            show("file transfer is not supported yet — images and text only");
+            if (!image) return;
+            event.preventDefault();
+            event.stopPropagation();
+            void (async () => {
+              await apiReady;
+              const png = await toPng(image);
+              if (!png) {
+                show("could not read image");
+                return;
+              }
+              if (png.size > 5 * 1024 * 1024) {
+                show("image too large (5MB max)");
+                return;
+              }
+              try {
+                const up = await fetch(apiUrl(`/api/clipboard/image`), {
+                  method: "POST",
+                  headers: { "Content-Type": "image/png" },
+                  body: png,
+                });
+                if (!up.ok) {
+                  show("could not send image");
+                  return;
+                }
+                lastSentImgHash = await sha1hex(await png.arrayBuffer());
+                show("image sent to Linux");
+                sendRemotePaste();
+              } catch {
+                show("could not send image");
+              }
+            })();
             return;
           }
           const text =

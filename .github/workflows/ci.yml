@@ -20,7 +20,8 @@ jobs:
         run: |
           bash -n computer/start.sh
           bash -n deploy/r2-backup.sh
-          python3 -m py_compile computer/file-api.py
+          sh -n computer/cups/yourdaas-pdf
+          python3 -m py_compile computer/file-api.py computer/audio-ws.py computer/video-ws.py computer/yd_guard.py
           python3 -m py_compile control/server.py control/db.py control/totp.py control/docker.py
 
       - name: Control-plane unit tests (VNC view filter)
@@ -40,7 +41,7 @@ jobs:
           print("vnc filter: all pass")
           EOF
 
-      - name: Regression tests (proxy methods, upload jail, view filter)
+      - name: Regression tests (proxy, view-only RFB filter, file API guard, snapshots)
         run: python3 -m unittest discover -s tests -v
 
       - name: Build computer image

@@ -7,11 +7,16 @@ WS /mic : accepts raw PCM16 mono 16kHz frames and plays them into the
           virtual mic sink (apps see it as the default source).
 """
 import asyncio
+import http
 import logging
 import os
+import sys
 import subprocess
 
 import websockets
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from yd_guard import request_allowed  # noqa: E402
 
 PORT = int(os.environ.get("AUDIO_PORT", "7072"))
 OUT_SOURCE = os.environ.get("YD_OUT", "yd_out.monitor")
@@ -54,8 +59,7 @@ async def handle_out(ws):
     except websockets.ConnectionClosed:
         pass
     finally:
-        proc.kill()
-        await proc.wait()
+        await stop_process(proc, kill=True)
 
 
 async def handle_mic(ws):
@@ -80,8 +84,25 @@ async def handle_mic(ws):
                 proc.stdin.close()
         except BrokenPipeError:
             pass
-        proc.terminate()
-        await proc.wait()
+        await stop_process(proc)
+
+
+async def guard(path, request_headers):
+    """Refuse handshakes from foreign pages / rebound hostnames (no auth
+    here: see yd_guard)."""
+    if not request_allowed(request_headers):
+        return http.HTTPStatus.FORBIDDEN, [], b"forbidden origin\n"
+    return None
+
+
+async def stop_process(proc, kill=False):
+    # The child may already be gone (ffmpeg/pacat failed or ended):
+    # signalling it then raises ProcessLookupError.
+    try:
+        proc.kill() if kill else proc.terminate()
+    except ProcessLookupError:
+        pass
+    await proc.wait()
 
 
 async def router(ws):
@@ -99,7 +120,8 @@ async def main():
     )
     # 0.0.0.0 inside the container netns: Docker forwards from the host
     # loopback only (see ports in docker-compose.yml), same as file-api.
-    async with websockets.serve(router, "0.0.0.0", PORT, max_size=1 << 20):
+    async with websockets.serve(router, "0.0.0.0", PORT, max_size=1 << 20,
+                                process_request=guard):
         log.info("audio-ws on :%d", PORT)
         await asyncio.Future()
 

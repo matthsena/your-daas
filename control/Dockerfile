@@ -1,8 +1,8 @@
 FROM debian:bookworm-slim
 
+# stdlib only: the container holding the Docker socket stays minimal.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
-    python3-websockets \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -17,7 +17,8 @@ ENV CONTROL_DB=/data/control.db \
     NET_NAME=your-daas_default \
     IDLE_MINUTES=30 \
     SESSION_HOURS=24 \
-    SWEEP_SEC=60
+    SWEEP_SEC=60 \
+    PYTHONUNBUFFERED=1
 
 EXPOSE 8080
 CMD ["python3", "/app/server.py"]

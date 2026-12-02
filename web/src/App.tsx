@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { DesktopViewer } from "./components/DesktopViewer";
 import { FileManager } from "./components/FileManager";
 import { SoundToggle } from "./components/SoundToggle";
+import { WebcamToggle } from "./components/WebcamToggle";
 import { Login } from "./components/Login";
 import { Console } from "./components/Console";
 import { ShareView } from "./components/ShareView";
@@ -125,6 +126,7 @@ export function App() {
             Fullscreen
           </button>
           <SoundToggle />
+          <WebcamToggle />
           <button type="button" onClick={() => setFilesOpen(true)}>
             Files
           </button>

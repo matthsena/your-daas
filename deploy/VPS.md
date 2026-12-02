@@ -5,8 +5,8 @@
 - Idle desktop: ~300–500 MB RAM.
 - Light active use (browser + terminal): ~1 GB.
 - Rule of thumb: a 32 GB host fits ~15–25 active users — more if most
-  sessions are idle. The single biggest margin lever is suspend/resume
-  (freeze idle containers), which is on the roadmap, not in the MVP.
+  sessions are idle. The single biggest margin lever is suspend/resume:
+  the control plane pauses desktops idle for `IDLE_MINUTES`.
 
 Start small (8 GB VPS for the first users), watch `docker stats`, and grow
 the host before adding orchestration.
@@ -23,6 +23,7 @@ the host before adding orchestration.
 
 ## Multi-user note
 
-This repo runs one desktop per compose project. Per-user isolation
-(1 container per account, subdomains, quotas) is Fase 1 of the roadmap —
-see `docs/ROADMAP.md`. Do not fake it by sharing one container between users.
+The control plane runs one container + one volume per account
+(`yourdaas-u-<name>`), with memory/CPU/disk/bandwidth quotas. Per-user
+subdomains are still on the roadmap (`docs/ROADMAP.md`). Do not fake
+isolation by sharing one container between users.

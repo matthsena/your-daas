@@ -8,18 +8,21 @@ browser ──HTTPS──► web (nginx)
    │                 ├─ /novnc/* ──┐ (legacy single-user computer)
    │                 ├─ /websockify ┤
    │                 ├─ /api/* ─────┤
-   │                 ├─ /audio/* ───┘
+   │                 ├─ /audio/* ───┤
+   │                 ├─ /video/* ───┘
    │                 ├─ /c/* ──────► control:8080 (auth API)
    │                 └─ /u/<user>/* ► control:8080 (authed proxy per user)
-   │                                   ├─ novnc/websockify → computer:6080
-   │                                   ├─ api/ → computer:7071
-   │                                   └─ audio/ → computer:7072
+   │                                   ├─ novnc/websockify → yourdaas-u-<user>:6080
+   │                                   ├─ api/ → :7071
+   │                                   ├─ audio/ → :7072
+   │                                   └─ video/ → :7073
    │
    └─ iframe allow="clipboard-read; clipboard-write" (clipboard needs it)
 ```
 
 Without the control plane running, the app falls back to legacy
-single-user mode (direct `/novnc`, `/api`, `/audio` routes).
+single-user mode (direct `/novnc`, `/api`, `/audio`, `/video` routes).
+The prod overlay never starts that legacy desktop (it has no login).
 
 Inside `computer` (`computer/start.sh` is PID 1's script):
 
@@ -29,6 +32,8 @@ Xvfb :1 (1280x800) ──► xfce4-session (wm + panel + desktop, 1 workspace)
                     ──► x11vnc :5900 (bound to 127.0.0.1 inside netns; published on loopback)
                     ──► websockify :6080 (VNC→WebSocket, serves /usr/share/novnc)
                     ──► file-api :7071 (Python stdlib only, jailed to $HOME)
+                    ──► audio-ws :7072, video-ws :7073 (WebSocket bridges)
+                    ──► cupsd (unprivileged, localhost:631) → printer "PDF" → ~/PDF
 autocutsel ×2 bridges X CLIPBOARD ↔ CUTBUFFER ↔ PRIMARY
 ```
 
@@ -39,12 +44,15 @@ autocutsel ×2 bridges X CLIPBOARD ↔ CUTBUFFER ↔ PRIMARY
 | `computer/Dockerfile` | Debian + XFCE + Brave + VNC stack (1.35GB image), `user` (uid 1000), canonical `.desktop` launchers |
 | `computer/start.sh` | boot order, plank pins via dconf, Brave Singleton lock cleanup |
 | `computer/viewer.html` | chromeless noVNC page (`yourdaas.html` in the image): keyboard focus, right-click passthrough, clipboard bridge |
-| `computer/file-api.py` | `GET /api/health, /api/files, /api/file`, `POST /api/mkdir`, `POST /api/upload?path=` (raw bytes, jailed, 1GB cap), audio + clipboard bridges; path-jailed, no auth (loopback only) |
-| `computer/audio-ws.py` | duplex audio: `/out` Opus/WebM speaker stream, `/mic` PCM16 mic injection; no auth (loopback only) |
+| `computer/file-api.py` | `GET /api/health, /api/files, /api/file, /api/download, /api/manifest`, `POST /api/mkdir`, `POST /api/upload?path=` (raw bytes, atomic, jailed, 1GB cap), audio + clipboard bridges; path-jailed, no auth (Host/Origin guard) |
+| `computer/audio-ws.py` | duplex audio: `/out` Opus/WebM speaker stream, `/mic` PCM16 mic injection; no auth (Host/Origin guard) |
+| `computer/video-ws.py` | webcam: `/cam` WebM from the browser → ffmpeg → v4l2loopback (docs/WEBCAM.md) |
+| `computer/yd_guard.py` | Host/Origin check shared by the three services above (anti DNS-rebinding / cross-site) |
+| `computer/cups/` | `yourdaas-pdf` CUPS backend + PPD for the rootless PDF printer |
 | `computer/desktop-files/` | canonical launchers with `StartupWMClass` (grouping depends on these) |
 | `computer/xfce/` | panel / wm / icon-theme defaults (first boot seeds; later the home volume wins) |
 | `web/src` | `DesktopViewer` (iframe), `FileManager` (file API), `api.ts` (routes) |
-| `control/` | auth (password+TOTP), per-user desktops via Docker socket, suspend/resume + idle sweeper, snapshots, share links, audit; HTTP+WS proxy with session/share auth (stdlib + python3-websockets) |
+| `control/` | auth (password+TOTP), per-user desktops via Docker socket, suspend/resume + idle sweeper, snapshots, share links, audit; HTTP+WS proxy with session/share auth (Python stdlib only) |
 
 ## Control plane model
 
@@ -53,10 +61,13 @@ autocutsel ×2 bridges X CLIPBOARD ↔ CUTBUFFER ↔ PRIMARY
 - Sessions: password → 5-min ticket → TOTP → 24h HttpOnly cookie.
 - Idle: web beacons genuine input (60s throttle); sweeper `pause`s past
   `IDLE_MINUTES` (default 30). Suspended desktops fail closed (409) until resume.
-- Snapshots: pause → tar volume → unpause; restore stops/wipes/extracts/starts.
+- Snapshots: pause → tar volume (optionally encrypted) → unpause; manual
+  and automatic snapshots are capped separately. Restore stops the
+  container, verifies the archive, then wipes/extracts and starts it again.
 - Shares (`#/s/<token>`, view|control, TTL): view mode is **protocol-enforced**
-  — the WS relay drops VNC Key/Pointer/CutText frames, `/mic` upgrades and
-  non-GET writes are refused. Control shares are full interaction.
+  — the WS relay parses the RFB stream and forwards only display requests
+  (no Key/Pointer/CutText); `/mic`, `/video` and the file API are refused.
+  Control shares are full interaction.
 
 ## Data & persistence
 

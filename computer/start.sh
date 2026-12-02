@@ -58,6 +58,53 @@ pactl load-module module-null-sink sink_name=yd_mic sink_properties=device.descr
 pactl load-module module-remap-source master=yd_mic.monitor source_name=yd_mic_in source_properties=device.description=YourDaaS_Microphone >/dev/null || true
 pactl set-default-source yd_mic_in >/dev/null || true
 
+# Virtual PDF printer "PDF": an unprivileged cupsd (no root or systemd at
+# runtime) whose yourdaas-pdf backend saves every job as a PDF in ~/PDF.
+# Config and spool are ephemeral (service tmp dir), rebuilt every boot.
+if command -v cupsd >/dev/null 2>&1 && [[ -x /usr/lib/cups/backend/yourdaas-pdf ]]; then
+  CUPS_DIR=/tmp/yourdaas/cups
+  mkdir -p "$CUPS_DIR/cache" "$CUPS_DIR/spool/tmp" "$CUPS_DIR/log" "$USER_HOME/PDF"
+  cat > "$CUPS_DIR/cups-files.conf" <<CONF
+ServerRoot $CUPS_DIR
+StateDir $CUPS_DIR
+CacheDir $CUPS_DIR/cache
+RequestRoot $CUPS_DIR/spool
+TempDir $CUPS_DIR/spool/tmp
+ErrorLog $CUPS_DIR/log/error_log
+AccessLog $CUPS_DIR/log/access_log
+PageLog $CUPS_DIR/log/page_log
+Printcap $CUPS_DIR/printcap
+SystemGroup $(id -gn)
+CONF
+  cat > "$CUPS_DIR/cupsd.conf" <<'CONF'
+Listen localhost:631
+Browsing Off
+WebInterface No
+DefaultAuthType None
+LogLevel warn
+<Location />
+  Order allow,deny
+  Allow localhost
+</Location>
+<Policy default>
+  <Limit All>
+    Order allow,deny
+    Allow localhost
+  </Limit>
+</Policy>
+CONF
+  cupsd -f -c "$CUPS_DIR/cupsd.conf" -s "$CUPS_DIR/cups-files.conf" >/tmp/yourdaas/cupsd.log 2>&1 &
+  # Register the queue once the scheduler answers, off the boot path.
+  (
+    for _ in $(seq 1 100); do
+      lpstat -r 2>/dev/null | grep -q "is running" && break
+      sleep 0.1
+    done
+    lpadmin -p PDF -E -v yourdaas-pdf:/ -P /usr/share/cups/model/yourdaas-pdf.ppd \
+      -D "Save as PDF (~/PDF)" && lpadmin -d PDF
+  ) >/tmp/yourdaas/lpadmin.log 2>&1 &
+fi
+
 # Full XFCE session (wm + panel + desktop) on the persistent HOME.
 xfce4-session >/tmp/yourdaas/xfce.log 2>&1 &
 
@@ -113,8 +160,9 @@ websockify --heartbeat=30 --web="$NOVNC_ROOT" 0.0.0.0:6080 127.0.0.1:5900 \
 
 python3 /usr/local/bin/yourdaas-file-api >/tmp/yourdaas/file-api.log 2>&1 &
 
-AUDIO_PORT="${AUDIO_PORT:-7072}"
 python3 /usr/local/bin/yourdaas-audio-ws >/tmp/yourdaas/audio-ws.log 2>&1 &
+
+python3 /usr/local/bin/yourdaas-video-ws >/tmp/yourdaas/video-ws.log 2>&1 &
 
 while kill -0 "$XVFB_PID" 2>/dev/null; do
   sleep 2

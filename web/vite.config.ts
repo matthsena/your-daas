@@ -26,6 +26,12 @@ export default defineConfig({
         ws: true,
         rewrite: (path) => path.replace(/^\/audio/, "") || "/",
       },
+      "/video": {
+        target: "ws://127.0.0.1:7073",
+        changeOrigin: true,
+        ws: true,
+        rewrite: (path) => path.replace(/^\/video/, "") || "/",
+      },
     },
   },
   preview: { port: 5174 },

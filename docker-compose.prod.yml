@@ -2,9 +2,21 @@
 # Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 services:
   computer:
+    # The legacy single-user desktop has no auth of its own, so production
+    # never runs it: every desktop goes through control's login. The service
+    # stays only so `--build` produces the image control spawns per user;
+    # nginx's legacy routes (/novnc, /websockify, /api, /audio, /video) then
+    # fail closed with 502.
+    command: ["true"]
+    restart: "no"
     ports: []
   web:
     ports: []
+  control:
+    ports: []
+    environment:
+      # Production is HTTPS-only (Cloudflare): session cookies get Secure.
+      - COOKIE_SECURE=${COOKIE_SECURE:-1}
   cloudflared:
     image: cloudflare/cloudflared:latest
     command: tunnel --no-autoupdate run

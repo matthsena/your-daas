@@ -22,6 +22,8 @@ export interface Me {
   container: { name: string | null; state: string; suspended: boolean };
   base: string;
   idle_minutes: number;
+  net_used_bytes: number;
+  net_quota_mb: number;
 }
 
 export async function fetchMe(): Promise<Me> {
@@ -39,13 +41,28 @@ export async function controlAlive(): Promise<boolean> {
   }
 }
 
-export async function register(username: string, password: string): Promise<{
+export async function register(username: string, password: string, invite = ""): Promise<{
   username: string;
   totp_secret: string;
   otpauth_url: string;
   container_state: string;
 }> {
-  return ctlJson(await post("/c/api/users/register", { username, password }));
+  return ctlJson(await post("/c/api/users/register", { username, password, invite }));
+}
+
+export interface Invite {
+  code: string;
+  used_by: number | null;
+  created_at: number;
+  used_at: number | null;
+}
+
+export async function listInvites(): Promise<{ invites: Invite[]; required: boolean }> {
+  return ctlJson(await fetch("/c/api/invites"));
+}
+
+export async function createInvite(): Promise<{ code: string }> {
+  return ctlJson(await post("/c/api/invites"));
 }
 
 export async function loginStep1(username: string, password: string): Promise<{ ticket: string }> {

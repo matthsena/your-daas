@@ -1,0 +1,23 @@
+#!/bin/sh
+# CUPS backend for the YourDaaS virtual PDF printer (runs as the desktop
+# user: cupsd itself is unprivileged). argv: job user title copies opts [file]
+if [ "$#" -eq 0 ]; then
+  echo 'file yourdaas-pdf:/ "YourDaaS PDF" "Save as PDF in ~/PDF"'
+  exit 0
+fi
+if [ "$#" -lt 5 ]; then
+  echo "ERROR: usage: $0 job user title copies options [file]" >&2
+  exit 1
+fi
+outdir="${YD_PDF_DIR:-/home/user/PDF}"
+mkdir -p "$outdir" || exit 1
+title="$(printf '%s' "$3" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-80)"
+[ -n "$title" ] || title="print"
+dest="$outdir/${title}-job$1.pdf"
+if [ -n "${6:-}" ]; then
+  cp -- "$6" "$dest" || exit 1
+else
+  cat > "$dest" || exit 1
+fi
+echo "INFO: saved $dest" >&2
+exit 0

@@ -44,13 +44,33 @@ CFG = {
     "idle_minutes": int(os.environ.get("IDLE_MINUTES", "30")),
     "session_hours": int(os.environ.get("SESSION_HOURS", "24")),
     "sweep_sec": int(os.environ.get("SWEEP_SEC", "60")),
+    # Brute-force guard for login/register/TOTP (per client IP).
+    "rate_attempts": int(os.environ.get("RATE_LIMIT_ATTEMPTS", "20")),
+    "rate_window_sec": int(os.environ.get("RATE_LIMIT_WINDOW_SEC", "300")),
+    # Set COOKIE_SECURE=1 when the app is only reached over HTTPS.
+    "cookie_secure": os.environ.get("COOKIE_SECURE", "") in ("1", "true"),
+    # Set REQUIRE_INVITE=1 to gate registration behind single-use invites.
+    "require_invite": os.environ.get("REQUIRE_INVITE", "") in ("1", "true"),
+    # >0: sweeper takes an automatic snapshot per user at this interval.
+    "auto_snapshot_hours": float(os.environ.get("AUTO_SNAPSHOT_HOURS", "0")),
+    # Snapshots are openssl-encrypted when this is set (also required to
+    # decrypt on restore); uploads to R2 run when the R2_* set is complete.
+    "backup_passphrase": os.environ.get("BACKUP_PASSPHRASE", ""),
+    "r2_endpoint": os.environ.get("R2_ENDPOINT", "").rstrip("/"),
+    "r2_bucket": os.environ.get("R2_BUCKET", ""),
+    "r2_access_key": os.environ.get("R2_ACCESS_KEY_ID", ""),
+    "r2_secret_key": os.environ.get("R2_SECRET_ACCESS_KEY", ""),
+    # Monthly-ish bandwidth cap per user (MB of container rx+tx); 0 = off.
+    "net_quota_mb": int(os.environ.get("USER_NET_MB", "0")),
+    # Optional /dev/videoN passed through for the webcam bridge.
+    "webcam_device": os.environ.get("WEBCAM_DEVICE", ""),
 }
 
 USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,31}$")
 SESSION_COOKIE = "yd_session"
 
 # Upstream ports inside every computer container.
-UPSTREAM = {"novnc": 6080, "websockify": 6080, "api": 7071, "audio": 7072}
+UPSTREAM = {"novnc": 6080, "websockify": 6080, "api": 7071, "audio": 7072, "video": 7073}
 
 # VNC client->server message types dropped for view-only shares.
 VNC_INPUT_TYPES = {4, 5, 6}  # KeyEvent, PointerEvent, ClientCutText
@@ -71,7 +91,10 @@ def view_allowed(sub: str, is_ws: bool, command: str) -> bool:
 
 
 def vnc_frame_dropped(mode: str, opcode: int, payload: bytes) -> bool:
-    """True if a client->server WS frame must not reach upstream."""
+    """Cheap frame-level pre-check: a view-mode binary frame that starts
+    with an input message. Not sufficient on its own (RFB is a byte
+    stream, so input can hide later in a frame or span frames):
+    RfbViewFilter is the authoritative view-only gate."""
     return mode == "view" and opcode == 0x2 and bool(payload) and payload[0] in VNC_INPUT_TYPES
 
 
@@ -87,7 +110,125 @@ def client_frame_dropped(mode: str, opcode: int, payload: bytes) -> bool:
         return True
     return vnc_frame_dropped(mode, opcode, payload)
 
-log = print
+
+class RfbViewFilter:
+    """Client->server RFB stream filter for view-only shares.
+
+    WebSocket frames carry an arbitrary slice of the RFB byte stream: one
+    frame can hold several messages, and a message can span frames. So
+    the stream is parsed here: only whole display messages are forwarded,
+    input (key/pointer/clipboard/resize/xvp power ops) is dropped whole,
+    and anything unknown raises ValueError so the relay closes the socket
+    (fail closed: its length, hence the next message boundary, is unknown).
+    Forwarded bytes are always complete allowed messages, so x11vnc parses
+    exactly what this filter decided.
+    """
+
+    VERSIONS = {b"RFB 003.003\n", b"RFB 003.007\n", b"RFB 003.008\n"}
+    MAX_MESSAGE = 1 << 20  # SetEncodings tops out at 4 + 4*65535 bytes
+
+    def __init__(self):
+        self._buf = bytearray()
+        self._stage = "version"
+        self._skip = 0  # bytes still to discard of a dropped message
+
+    def _handshake_len(self) -> int:
+        return {"version": 12, "security": 1, "vncauth": 16, "init": 1}[self._stage]
+
+    def _advance(self, chunk: bytes):
+        if self._stage == "version":
+            if chunk not in self.VERSIONS:
+                raise ValueError("unsupported RFB version")
+            # 3.3: the server picks the security type, client sends nothing.
+            self._stage = "init" if chunk == b"RFB 003.003\n" else "security"
+        elif self._stage == "security":
+            if chunk[0] == 1:  # None
+                self._stage = "init"
+            elif chunk[0] == 2:  # VNC auth: 16-byte challenge response
+                self._stage = "vncauth"
+            else:
+                raise ValueError("unsupported RFB security type")
+        elif self._stage == "vncauth":
+            self._stage = "init"
+        else:  # ClientInit (shared flag)
+            self._stage = "msgs"
+
+    @staticmethod
+    def _message(buf):
+        """(length, allowed) of the message at buf[0], or None if more
+        header bytes are needed."""
+        t = buf[0]
+        if t == 0:  # SetPixelFormat
+            return 20, True
+        if t == 2:  # SetEncodings
+            if len(buf) < 4:
+                return None
+            return 4 + 4 * int.from_bytes(buf[2:4], "big"), True
+        if t == 3:  # FramebufferUpdateRequest
+            return 10, True
+        if t == 4:  # KeyEvent
+            return 8, False
+        if t == 5:  # PointerEvent
+            return 6, False
+        if t == 6:  # ClientCutText (negative length = extended clipboard)
+            if len(buf) < 8:
+                return None
+            n = abs(int.from_bytes(buf[4:8], "big", signed=True))
+            if n > 1 << 26:
+                raise ValueError("clipboard message too large")
+            return 8 + n, False
+        if t == 150:  # EnableContinuousUpdates
+            return 10, True
+        if t == 248:  # ClientFence
+            if len(buf) < 9:
+                return None
+            return 9 + buf[8], True
+        if t == 250:  # xvp (shutdown/reboot/reset)
+            return 4, False
+        if t == 251:  # SetDesktopSize
+            if len(buf) < 7:
+                return None
+            return 8 + 16 * buf[6], False
+        raise ValueError(f"RFB message type {t} not allowed in view mode")
+
+    def feed(self, data: bytes) -> bytes:
+        """Consume client bytes; return the bytes safe to forward."""
+        out = bytearray()
+        if self._skip:
+            n = min(self._skip, len(data))
+            self._skip -= n
+            data = data[n:]
+        self._buf += data
+        while self._buf:
+            if self._stage != "msgs":
+                need = self._handshake_len()
+                if len(self._buf) < need:
+                    break
+                chunk = bytes(self._buf[:need])
+                self._advance(chunk)
+                del self._buf[:need]
+                out += chunk
+                continue
+            info = self._message(self._buf)
+            if info is None:
+                break
+            length, allowed = info
+            if allowed:
+                if length > self.MAX_MESSAGE:
+                    raise ValueError("RFB message too large")
+                if len(self._buf) < length:
+                    break
+                out += self._buf[:length]
+                del self._buf[:length]
+            else:
+                take = min(length, len(self._buf))
+                del self._buf[:take]
+                self._skip = length - take
+        return bytes(out)
+
+
+def log(*args):
+    print(*args, flush=True)  # unbuffered: docker logs show it right away
 
 
 # ---------- small http helpers ----------
@@ -162,10 +303,41 @@ def current_user(handler):
     return u, s
 
 
+def _session_cookie(value, max_age) -> str:
+    secure = "; Secure" if CFG["cookie_secure"] else ""
+    return f"{SESSION_COOKIE}={value}; HttpOnly; Path=/; SameSite=Lax; Max-Age={max_age}{secure}"
+
+
 def set_session_cookie(handler, headers, token, max_age):
-    headers["Set-Cookie"] = (
-        f"{SESSION_COOKIE}={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age={max_age}"
-    )
+    headers["Set-Cookie"] = _session_cookie(token, max_age)
+
+
+# ---------- rate limiting (auth endpoints, per client IP) ----------
+
+_rate_hits: dict = {}
+_rate_lock = threading.Lock()
+
+
+def rate_limited(handler, bucket: str) -> bool:
+    """Record one attempt; True when this IP exceeded the auth budget."""
+    ip = client_ip(handler)
+    key = f"{bucket}:{ip}"
+    now = time.time()
+    with _rate_lock:
+        hits = [t for t in _rate_hits.get(key, []) if now - t < CFG["rate_window_sec"]]
+        hits.append(now)
+        _rate_hits[key] = hits
+        return len(hits) > CFG["rate_attempts"]
+
+
+def prune_rate_hits(now=None):
+    """Drop buckets whose attempts all aged out (else one entry per IP
+    ever seen stays in memory forever)."""
+    now = time.time() if now is None else now
+    with _rate_lock:
+        for key in [k for k, hits in _rate_hits.items()
+                    if not hits or now - hits[-1] >= CFG["rate_window_sec"]]:
+            del _rate_hits[key]
 
 
 def slug_of(username: str) -> str:
@@ -212,6 +384,15 @@ def _create_computer_container(user, cname, vname):
     env = []
     if os.environ.get("TZ"):
         env.append(f"TZ={os.environ['TZ']}")
+    if os.environ.get("USER_DISK_QUOTA_MB"):
+        try:
+            env.append(f"YD_HOME_QUOTA_BYTES={int(os.environ['USER_DISK_QUOTA_MB']) * 1024 * 1024}")
+        except ValueError:
+            pass
+    devices = None
+    if CFG["webcam_device"]:
+        devices = [{"PathOnHost": CFG["webcam_device"],
+                    "PathInContainer": "/dev/video0", "CgroupPermissions": "rwm"}]
     host_extra = {}
     # Optional per-user caps (quotas phase 1): e.g. USER_MEM_LIMIT=4g,
     # USER_NANO_CPUS=2000000000 (=2 CPUs). Unset = host default (uncapped).
@@ -225,6 +406,10 @@ def _create_computer_container(user, cname, vname):
             host_extra["NanoCpus"] = int(os.environ["USER_NANO_CPUS"])
         except ValueError:
             pass
+    if devices:
+        # The passed-through node keeps the host's root:video 0660 mode;
+        # the desktop runs as uid 1000, so it needs the video group to open it.
+        host_extra["GroupAdd"] = ["video"]
     dock.create_container(
         cname, CFG["computer_image"],
         binds=[f"{vname}:/home/user", "/etc/localtime:/etc/localtime:ro"],
@@ -232,6 +417,7 @@ def _create_computer_container(user, cname, vname):
         labels={"yourdaas.owner": user["username"], "yourdaas.managed": "1"},
         env=env,
         host_extra=host_extra or None,
+        devices=devices,
     )
     db.run("UPDATE users SET container=?, volume=?, state='created' WHERE id=?",
            (cname, vname, user["id"]))
@@ -259,11 +445,12 @@ def ensure_desktop(user):
     return state
 
 
-def helper_run_volumes(data_volume, cmd):
+def helper_run_volumes(data_volume, cmd, env=None):
     name = f"yourdaas-helper-{int(time.time())}-{secrets.token_hex(4)}"
     body = {
         "Image": CFG["helper_image"],
         "Cmd": ["sh", "-c", cmd],
+        "Env": env or [],
         "Labels": {"yourdaas.helper": "1"},
         "User": "0:0",
         "HostConfig": {
@@ -289,6 +476,8 @@ def helper_run_volumes(data_volume, cmd):
 # ---------- API handlers ----------
 
 def api_register(handler):
+    if rate_limited(handler, "register"):
+        return send_json(handler, {"error": "too many attempts, try again later"}, 429)
     body = read_json(handler)
     username = str(body.get("username") or "").strip().lower()
     password = str(body.get("password") or "")
@@ -296,21 +485,22 @@ def api_register(handler):
         return send_json(handler, {"error": "username: 3-32 chars, a-z 0-9 _ -"}, 400)
     if len(password) < 8:
         return send_json(handler, {"error": "password: min 8 chars"}, 400)
-    if db.q("SELECT id FROM users WHERE username=?", (username,), one=True):
-        return send_json(handler, {"error": "username taken"}, 409)
-    is_admin = 1 if not db.q("SELECT id FROM users LIMIT 1", one=True) else 0
+    code = str(body.get("invite") or "").strip()
+    # Hash before taking the lock: PBKDF2 is deliberately slow.
     phash, salt = db.hash_password(password)
     secret = totp.new_secret()
-    uid = db.run(
-        "INSERT INTO users(username,pass_hash,pass_salt,totp_secret,is_admin,created_at,last_beat)"
-        " VALUES (?,?,?,?,?,?,?)",
-        (username, phash, salt, secret, is_admin, db.now(), db.now()),
-    )
+    # Check-then-insert must be atomic: two concurrent signups could both
+    # become admin, or both spend the same single-use invite.
+    with db.transaction():
+        uid, err = _register_locked(username, phash, salt, secret, code)
+    if err:
+        return send_json(handler, {"error": err[1]}, err[0])
     user = db.q("SELECT * FROM users WHERE id=?", (uid,), one=True)
+    is_admin = user["is_admin"]
     try:
         state = ensure_desktop(user)
     except Exception as e:
-        state = f"error: {e}"
+        state = f"error: {str(e)[:200]}"
     audit(uid, username, "register", username, handler)
     audit(uid, username, "desktop.ensure", container_name(username), handler)
     return send_json(handler, {
@@ -322,7 +512,35 @@ def api_register(handler):
     }, 201)
 
 
+def _register_locked(username, phash, salt, secret, code):
+    """Body of api_register under db.transaction(): (uid, None) or
+    (None, (status, error))."""
+    if db.q("SELECT id FROM users WHERE username=?", (username,), one=True):
+        return None, (409, "username taken")
+    is_admin = 1 if not db.q("SELECT id FROM users LIMIT 1", one=True) else 0
+    needs_invite = CFG["require_invite"] and not is_admin
+    if needs_invite and not (code and db.q(
+            "SELECT code FROM invites WHERE code=? AND used_by IS NULL", (code,), one=True)):
+        return None, (403, "a valid invite code is required")
+    uid = db.run(
+        "INSERT INTO users(username,pass_hash,pass_salt,totp_secret,is_admin,created_at,last_beat)"
+        " VALUES (?,?,?,?,?,?,?)",
+        (username, phash, salt, secret, is_admin, db.now(), db.now()),
+    )
+    if needs_invite:
+        db.run("UPDATE invites SET used_by=?, used_at=? WHERE code=? AND used_by IS NULL",
+               (uid, db.now(), code))
+    return uid, None
+
+
+# Unknown usernames still pay one PBKDF2 round: no timing oracle for
+# which accounts exist.
+_DUMMY_SALT = "00" * 16
+
+
 def api_login(handler):
+    if rate_limited(handler, "login"):
+        return send_json(handler, {"error": "too many attempts, try again later"}, 429)
     body = read_json(handler)
     username = str(body.get("username") or "").strip().lower()
     password = str(body.get("password") or "")
@@ -331,6 +549,8 @@ def api_login(handler):
     if user:
         phash, _ = db.hash_password(password, user["pass_salt"])
         ok = hmac.compare_digest(phash, user["pass_hash"])
+    else:
+        db.hash_password(password, _DUMMY_SALT)
     if not ok:
         audit(None, username, "login.failed", username, handler)
         return send_json(handler, {"error": "invalid credentials"}, 401)
@@ -358,6 +578,8 @@ def _new_user_session(handler, user):
 
 
 def api_login_totp(handler):
+    if rate_limited(handler, "login"):
+        return send_json(handler, {"error": "too many attempts, try again later"}, 429)
     body = read_json(handler)
     ticket = str(body.get("ticket") or "")
     code = str(body.get("code") or "")
@@ -377,8 +599,7 @@ def api_logout(handler):
     token = read_cookies(handler).get(SESSION_COOKIE, "")
     if token:
         db.run("DELETE FROM sessions WHERE token=?", (token,))
-    return send_json(handler, {"ok": True}, 200,
-                     {"Set-Cookie": f"{SESSION_COOKIE}=; HttpOnly; Path=/; Max-Age=0"})
+    return send_json(handler, {"ok": True}, 200, {"Set-Cookie": _session_cookie("", 0)})
 
 
 def user_payload(user):
@@ -389,6 +610,8 @@ def user_payload(user):
                       "suspended": state == "paused"},
         "base": f"/u/{slug_of(user['username'])}",
         "idle_minutes": CFG["idle_minutes"],
+        "net_used_bytes": int(user["net_used_bytes"] or 0),
+        "net_quota_mb": CFG["net_quota_mb"],
     }
 
 
@@ -404,6 +627,32 @@ def require_user(handler):
 
 HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
                "te", "trailers", "transfer-encoding", "upgrade"}
+
+# Never forwarded to a user's computer. The container is user-controlled
+# (its owner can replace the services on these ports), so browser
+# credentials must not reach it: an admin, or a guest who is also logged
+# in here, would hand over their control-plane session. Origin goes too:
+# control already authenticated the request, and the computer services
+# reject unexpected browser origins. No WS extensions: frames are relayed
+# (and parsed, for view shares) as plain uncompressed data.
+STRIP_REQUEST_HEADERS = {"cookie", "authorization", "origin", "sec-websocket-extensions"}
+
+# A user's computer must not plant or overwrite cookies on the app origin;
+# Server/Date come from send_response() already.
+STRIP_RESPONSE_HEADERS = {"set-cookie", "server", "date"}
+
+UPSTREAM_TIMEOUT = 60
+
+
+def forward_headers(handler, host, ws=False):
+    """Client headers safe to send upstream, with Host/X-Forwarded-For set."""
+    drop = STRIP_REQUEST_HEADERS | {"host", "x-forwarded-for"}
+    # A WS handshake needs Connection/Upgrade; it never carries a body.
+    drop |= {"content-length", "transfer-encoding"} if ws else HOP_HEADERS
+    fwd = {k: v for k, v in handler.headers.items() if k.lower() not in drop}
+    fwd["Host"] = host
+    fwd["X-Forwarded-For"] = client_ip(handler)
+    return fwd
 
 
 def resolve_proxy_access(handler, slug):
@@ -434,196 +683,210 @@ def proxy_target(sub):
     if head == "novnc":
         # websockify serves the noVNC files at its root: strip the prefix
         # (same as the legacy nginx location).
-        return 6080, f"/{rest}" if rest else "/"
+        return UPSTREAM["novnc"], f"/{rest}" if rest else "/"
     if head == "websockify":
-        return 6080, "/websockify"
+        return UPSTREAM["websockify"], "/websockify"
     if head == "api":
-        return 7071, f"/api/{rest}" if rest else "/api/"
+        return UPSTREAM["api"], f"/api/{rest}" if rest else "/api/"
     if head == "audio":
-        return 7072, f"/{rest}" if rest else "/"
+        return UPSTREAM["audio"], f"/{rest}" if rest else "/"
+    if head == "video":
+        return UPSTREAM["video"], f"/{rest}" if rest else "/"
     return None, None
 
 
 SPOOL_THRESHOLD = 64 * 1024 * 1024
+MAX_BODY = 1024 * 1024 * 1024 + 65536
+
+
+def _remove_quietly(path):
+    if path:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def read_body_spooled(handler, length):
     """Read a request body, spooling large ones to disk so a 1GB upload
-    never balloons proxy RAM. Returns (bytes_or_None, tmp_path_or_None)."""
+    never balloons proxy RAM. Returns (bytes_or_None, tmp_path_or_None).
+    Raises ValueError on a short body: forwarding it with the original
+    Content-Length would stall upstream and store a truncated file."""
     if length <= 0:
         return None, None
     if length <= SPOOL_THRESHOLD:
-        return handler.rfile.read(length), None
-    tmp = tempfile.NamedTemporaryFile(prefix="yd-up-", dir="/tmp", delete=False)
+        data = handler.rfile.read(length)
+        if len(data) != length:
+            raise ValueError("short request body")
+        return data, None
+    tmp = tempfile.NamedTemporaryFile(prefix="yd-up-", delete=False)
     try:
         remaining = length
         while remaining > 0:
             chunk = handler.rfile.read(min(1048576, remaining))
             if not chunk:
-                break
+                raise ValueError("short request body")
             tmp.write(chunk)
             remaining -= len(chunk)
         tmp.close()
         return None, tmp.name
-    except Exception:
-        try:
-            tmp.close()
-        except Exception:
-            pass
-        try:
-            os.remove(tmp.name)
-        except Exception:
-            pass
+    except BaseException:
+        tmp.close()
+        _remove_quietly(tmp.name)
         raise
 
 
 def proxy_http(handler, username, mode, port, upath):
-    if mode == "view":
-        if handler.command not in ("GET", "HEAD", "OPTIONS"):
-            return send_json(handler, {"error": "view-only share"}, 403)
+    if mode == "view" and handler.command not in ("GET", "HEAD", "OPTIONS"):
+        return send_json(handler, {"error": "view-only share"}, 403)
     try:
         length = int(handler.headers.get("Content-Length") or 0)
     except ValueError:
         return send_json(handler, {"error": "invalid Content-Length"}, 400)
     if length < 0:
         return send_json(handler, {"error": "invalid Content-Length"}, 400)
-    if length > 1024 * 1024 * 1024 + 65536:
+    if length > MAX_BODY:
         return send_json(handler, {"error": "body too large"}, 413)
+    if handler.command == "OPTIONS" and mode == "view":
+        return send_json(handler, {"ok": True})
     try:
         body, spooled = read_body_spooled(handler, length)
     except Exception:
         return send_json(handler, {"error": "failed reading request"}, 400)
-    if handler.command == "OPTIONS" and mode == "view":
-        if spooled:
-            try:
-                os.remove(spooled)
-            except Exception:
-                pass
-        return send_json(handler, {"ok": True})
     cname = container_name(username)
-    conn = http.client.HTTPConnection(cname, port, timeout=15)
+    conn = http.client.HTTPConnection(cname, port, timeout=UPSTREAM_TIMEOUT)
     try:
-        fwd = {}
-        for k, v in handler.headers.items():
-            if k.lower() in HOP_HEADERS:
-                continue
-            fwd[k] = v
-        fwd["Host"] = f"{cname}:{port}"
-        fwd["X-Forwarded-For"] = client_ip(handler)
+        fwd = forward_headers(handler, f"{cname}:{port}")
         if spooled:
             fwd["Content-Length"] = str(length)
-            conn.putrequest(handler.command, upath, skip_accept_encoding=True)
+            # skip_host: fwd already carries Host (no duplicate header).
+            conn.putrequest(handler.command, upath, skip_host=True, skip_accept_encoding=True)
             for k, v in fwd.items():
                 conn.putheader(k, v)
             conn.endheaders()
-            try:
-                with open(spooled, "rb") as f:
-                    while True:
-                        chunk = f.read(1048576)
-                        if not chunk:
-                            break
-                        conn.send(chunk)
-            finally:
-                try:
-                    os.remove(spooled)
-                except Exception:
-                    pass
+            with open(spooled, "rb") as f:
+                while True:
+                    chunk = f.read(1048576)
+                    if not chunk:
+                        break
+                    conn.send(chunk)
         else:
             conn.request(handler.command, upath, body=body, headers=fwd)
         res = conn.getresponse()
-        data = res.read(1024 * 1024 * 1024 + 65536)
     except Exception as e:
-        try:
-            conn.close()
-        except Exception:
-            pass
-        return send_json(handler, {"error": f"upstream unreachable ({type(e).__name__})"}, 502)
-    try:
         conn.close()
-    except Exception:
-        pass
-    handler.send_response(res.status)
-    for k, v in res.getheaders():
-        if k.lower() in HOP_HEADERS or k.lower() == "content-length":
-            continue
-        handler.send_header(k, v)
-    handler.send_header("Content-Length", str(len(data)))
-    handler.end_headers()
-    if handler.command != "HEAD":
-        handler.wfile.write(data)
-    touch_beat(username)
+        return send_json(handler, {"error": f"upstream unreachable ({type(e).__name__})"}, 502)
+    finally:
+        _remove_quietly(spooled)
+    # Stream the reply: downloads (whole folders as .tar.gz) can be far
+    # larger than RAM, and buffering capped them at 1GB, silently cut.
+    try:
+        handler.send_response(res.status)
+        has_length = False
+        for k, v in res.getheaders():
+            kl = k.lower()
+            if kl in HOP_HEADERS or kl in STRIP_RESPONSE_HEADERS:
+                continue
+            has_length = has_length or kl == "content-length"
+            handler.send_header(k, v)
+        handler.end_headers()
+        if not has_length:
+            handler.close_connection = True  # body is delimited by EOF
+        if handler.command != "HEAD":
+            while True:
+                chunk = res.read(65536)
+                if not chunk:
+                    break
+                handler.wfile.write(chunk)
+    except (OSError, http.client.HTTPException):
+        handler.close_connection = True
+    finally:
+        conn.close()
 
 
 def touch_beat(username):
     db.run("UPDATE users SET last_beat=? WHERE username=?", (db.now(), username))
 
 
-# ----- websocket relay with view-only VNC filtering -----
+# ----- websocket relay with view-only RFB filtering -----
 
-def read_ws_frame(rfile):
-    h = rfile.read(2)
-    if len(h) < 2:
+WS_VIEW_MAX_FRAME = 1 << 20
+
+
+def _read_exact(f, n):
+    data = f.read(n) if n else b""
+    return data if len(data) == n else None
+
+
+def read_ws_header(f):
+    """One frame header: (first_byte, opcode, payload_len, mask, raw) or None at EOF."""
+    h = _read_exact(f, 2)
+    if h is None:
         return None
-    b1, b2 = h[0], h[1]
-    opcode = b1 & 0x0F
-    ln = b2 & 0x7F
+    ln = h[1] & 0x7F
     ext = b""
-    if ln == 126:
-        ext = rfile.read(2)
-        if len(ext) < 2:
-            return None
-        ln = int.from_bytes(ext, "big")
-    elif ln == 127:
-        ext = rfile.read(8)
-        if len(ext) < 8:
+    if ln in (126, 127):
+        ext = _read_exact(f, 2 if ln == 126 else 8)
+        if ext is None:
             return None
         ln = int.from_bytes(ext, "big")
     mask = b""
-    if b2 & 0x80:
-        mask = rfile.read(4)
-        if len(mask) < 4:
+    if h[1] & 0x80:
+        mask = _read_exact(f, 4)
+        if mask is None:
             return None
-    payload = b""
-    while len(payload) < ln:
-        chunk = rfile.read(ln - len(payload))
+    return h[0], h[0] & 0x0F, ln, mask, h + ext + mask
+
+
+def copy_exact(src, write, n) -> bool:
+    """Stream exactly n bytes from src to write(); False on early EOF."""
+    while n > 0:
+        chunk = src.read(min(65536, n))
         if not chunk:
-            return None
-        payload += chunk
-    raw = h + ext + mask + payload
-    if mask:
-        payload = bytes(p ^ mask[i % 4] for i, p in enumerate(payload))
-    return opcode, payload, raw
+            return False
+        write(chunk)
+        n -= len(chunk)
+    return True
 
 
-def write_ws_frame(wfile, opcode, payload, lock):
+def ws_mask(payload: bytes, key: bytes) -> bytes:
+    """XOR with the 4-byte key (masking and unmasking are the same op)."""
+    n = len(payload)
+    if not n or not key:
+        return payload
+    k = (key * (n // 4 + 1))[:n]
+    return (int.from_bytes(payload, "big") ^ int.from_bytes(k, "big")).to_bytes(n, "big")
+
+
+def encode_ws_frame(opcode: int, payload: bytes, masked: bool) -> bytes:
+    """Single FIN frame. Client->server frames must be masked (RFC 6455)."""
     ln = len(payload)
-    head = bytes([0x80 | opcode])
+    bit = 0x80 if masked else 0
     if ln < 126:
-        head += bytes([ln])
+        head = bytes([0x80 | opcode, bit | ln])
     elif ln < 65536:
-        head += b"\x7e" + ln.to_bytes(2, "big")
+        head = bytes([0x80 | opcode, bit | 126]) + ln.to_bytes(2, "big")
     else:
-        head += b"\x7f" + ln.to_bytes(8, "big")
-    with lock:
-        wfile.write(head + payload)
-        wfile.flush()
+        head = bytes([0x80 | opcode, bit | 127]) + ln.to_bytes(8, "big")
+    if not masked:
+        return head + payload
+    key = secrets.token_bytes(4)
+    return head + key + ws_mask(payload, key)
 
 
 def proxy_ws(handler, username, mode, port, upath):
-    # Rebuild the client handshake for upstream; relay bytes both ways.
-    # View-only shares drop VNC input messages (Key/Pointer/CutText).
+    """Relay a WebSocket to the user's computer. Full/control traffic is
+    copied frame by frame without buffering; view shares go through
+    RfbViewFilter and only the display messages it allows are re-framed."""
+    cname = container_name(username)
     try:
-        up = socket.create_connection((container_name(username), port), timeout=10)
+        up = socket.create_connection((cname, port), timeout=10)
     except Exception as e:
         return send_json(handler, {"error": f"upstream unreachable ({type(e).__name__})"}, 502)
     lines = [f"GET {upath} HTTP/1.1"]
-    for k, v in handler.headers.items():
-        if k.lower() in ("host", "content-length"):
-            continue
-        lines.append(f"{k}: {v}")
-    lines.append(f"Host: {container_name(username)}:{port}")
-    lines.append("")
-    lines.append("")
+    lines += [f"{k}: {v}" for k, v in forward_headers(handler, f"{cname}:{port}", ws=True).items()]
+    lines += ["", ""]
+    uf = None
     try:
         up.sendall("\r\n".join(lines).encode())
         uf = up.makefile("rb")
@@ -636,102 +899,122 @@ def proxy_ws(handler, username, mode, port, upath):
             if len(head) > 16384:
                 raise RuntimeError("handshake too large")
     except Exception as e:
-        try:
-            up.close()
-        except Exception:
-            pass
+        if uf:
+            uf.close()
+        up.close()
         return send_json(handler, {"error": f"upstream handshake failed ({e})"}, 502)
+    # The connect timeout must not outlive the handshake: these sockets sit
+    # silent for long stretches (static screen; mic/webcam uploads never get
+    # a reply), and a lingering 10s timeout killed them mid-session.
+    up.settimeout(None)
     try:
         status = head.split(b"\r\n", 1)[0].decode(errors="replace")
         if " 101 " not in status:
-            try:
-                up.close()
-            except Exception:
-                pass
+            uf.close()
+            up.close()
             return send_json(handler, {"error": f"upstream refused WS ({status[:60]})"}, 502)
         handler.send_response(101)
         for line in head.split(b"\r\n")[1:]:
             if not line or b":" not in line:
                 continue
             k, v = line.split(b":", 1)
-            kl = k.decode(errors="replace").strip().lower()
-            if kl in ("transfer-encoding", "content-length"):
+            k = k.decode(errors="replace").strip()
+            if k.lower() in ("transfer-encoding", "content-length") or k.lower() in STRIP_RESPONSE_HEADERS:
                 continue
-            handler.send_header(k.decode(errors="replace").strip(), v.decode(errors="replace").strip())
+            handler.send_header(k, v.decode(errors="replace").strip())
         handler.end_headers()
-    except (BrokenPipeError, ConnectionResetError):
-        try:
-            up.close()
-        except Exception:
-            pass
-        return
+    except OSError:
+        uf.close()
+        up.close()
+        return None
     dead = threading.Event()
-    wlock = threading.Lock()
+    view = mode == "view"
+
+    def shutdown_up():
+        try:
+            up.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def client_to_server():
+        rfb = RfbViewFilter() if view else None
+        closing = False
         try:
             while not dead.is_set():
-                fr = read_ws_frame(handler.rfile)
-                if fr is None:
+                hdr = read_ws_header(handler.rfile)
+                if hdr is None:
                     break
-                opcode, payload, raw = fr
-                if opcode == 0x8:
-                    try:
-                        up.sendall(raw)
-                    except Exception:
-                        pass
-                    break
-                if opcode in (0x0, 0x1) and client_frame_dropped(mode, opcode, payload):
-                    continue  # view-only: text/continuation can smuggle input
-                if opcode == 0x1:
-                    # text frames pass through (rare on these sockets)
-                    try:
-                        up.sendall(raw)
-                    except Exception:
-                        break
-                    continue
-                if opcode == 0x9 or opcode == 0xA:
-                    try:
-                        up.sendall(raw)
-                    except Exception:
-                        break
-                    continue
-                # binary data frame
-                if client_frame_dropped(mode, opcode, payload):
-                    continue  # enforce view-only: drop input
-                try:
+                first, opcode, ln, mask, raw = hdr
+                if not view:
                     up.sendall(raw)
-                except Exception:
+                    if not copy_exact(handler.rfile, up.sendall, ln):
+                        break
+                    if opcode == 0x8:
+                        closing = True
+                        break
+                    continue
+                # View-only: small frames, parsed and re-framed (masked).
+                if ln > WS_VIEW_MAX_FRAME or first & 0x70:
+                    break  # oversized, or RSV bits with no negotiated extension
+                payload = _read_exact(handler.rfile, ln)
+                if payload is None:
                     break
+                payload = ws_mask(payload, mask)
+                if opcode == 0x8:
+                    up.sendall(encode_ws_frame(0x8, payload, masked=True))
+                    closing = True
+                    break
+                if opcode in (0x9, 0xA):
+                    up.sendall(encode_ws_frame(opcode, payload, masked=True))
+                    continue
+                if client_frame_dropped(mode, opcode, payload) or opcode != 0x2:
+                    continue
+                allowed = rfb.feed(payload)
+                if allowed:
+                    up.sendall(encode_ws_frame(0x2, allowed, masked=True))
+        except (OSError, ValueError):
+            pass  # ValueError: RfbViewFilter refused the stream (fail closed)
         finally:
-            dead.set()
-            try:
-                up.shutdown(socket.SHUT_RDWR)
-            except Exception:
-                pass
+            if closing:
+                # Closing handshake: let upstream answer (its close frame
+                # carries the app's code) and only force teardown if it
+                # never does. Shutting down now raced that reply away.
+                timer = threading.Timer(5, shutdown_up)
+                timer.daemon = True
+                timer.start()
+            else:
+                dead.set()
+                shutdown_up()
 
     t = threading.Thread(target=client_to_server, daemon=True)
     t.start()
     try:
         while not dead.is_set():
-            fr = read_ws_frame(uf)
-            if fr is None:
+            hdr = read_ws_header(uf)
+            if hdr is None:
                 break
-            opcode, payload, raw = fr
+            _first, opcode, ln, _mask, raw = hdr
+            handler.wfile.write(raw)
+            if not copy_exact(uf, handler.wfile.write, ln):
+                break
             if opcode == 0x8:
-                break
-            if opcode in (0x1, 0x2):
-                write_ws_frame(handler.wfile, opcode, payload, wlock)
-                continue
-            if opcode in (0x9, 0xA):
-                write_ws_frame(handler.wfile, opcode, payload, wlock)
-                continue
+                break  # close frame forwarded: app close codes (4404) reach the page
+    except OSError:
+        pass
     finally:
         dead.set()
+        for closer in (uf.close, up.close):
+            try:
+                closer()
+            except OSError:
+                pass
+        # Wake the reader thread (blocked in recv on the client socket) so
+        # neither it nor this handler's teardown waits on the browser.
         try:
-            up.close()
-        except Exception:
+            handler.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
             pass
+        t.join(timeout=5)
     handler.close_connection = True
 
 
@@ -787,6 +1070,11 @@ def api_resume(handler):
             return send_json(handler, {"error": str(e)[:200]}, 502)
         db.run("UPDATE users SET state='running', last_beat=? WHERE id=?",
                (db.now(), user["id"]))
+        # Resuming from the bandwidth cap starts a new metering cycle. Any
+        # other resume (idle/manual suspend) keeps the count: wiping it on
+        # every idle resume meant the cap could never be reached.
+        if net_over_quota(user["net_used_bytes"]):
+            db.run("UPDATE users SET net_used_bytes=0 WHERE id=?", (user["id"],))
         audit(user["id"], user["username"], "desktop.resume", cname, handler)
     return send_json(handler, {"state": state})
 
@@ -809,7 +1097,12 @@ def snap_name():
     return "snap-" + time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(3)
 
 
+# Kept per user and per kind: automatic snapshots rotate among themselves
+# and never evict the snapshots a user took on purpose.
 MAX_SNAPSHOTS_PER_USER = 10
+MAX_AUTO_SNAPSHOTS_PER_USER = 7
+
+SNAP_NAME_RE = re.compile(r"^snap-[0-9]{8}-[0-9]{6}(-[0-9a-f]+)?$")
 
 
 def api_snapshots_list(handler):
@@ -821,49 +1114,193 @@ def api_snapshots_list(handler):
     return send_json(handler, {"snapshots": rows})
 
 
-def api_snapshot_create(handler):
-    user = require_user(handler)
-    if not user:
-        return None
-    body = read_json(handler)
-    note = str(body.get("note") or "")[:120]
+def _snap_path(uid, name, encrypted):
+    return os.path.join(CFG["snap_dir"], str(uid), name + (".tgz.enc" if encrypted else ".tgz"))
+
+
+def _r2_configured() -> bool:
+    return bool(CFG["r2_endpoint"] and CFG["r2_bucket"]
+                and CFG["r2_access_key"] and CFG["r2_secret_key"])
+
+
+def _s3_put(local_path, key):
+    """Minimal SigV4 PUT to an S3-compatible endpoint (R2). Streams the
+    file with UNSIGNED-PAYLOAD so multi-GB tarballs never enter RAM."""
+    ep = urllib.parse.urlparse(CFG["r2_endpoint"])
+    host = ep.netloc
+    path = "/" + CFG["r2_bucket"] + "/" + urllib.parse.quote(key)
+    now = time.gmtime()
+    amz_date = time.strftime("%Y%m%dT%H%M%SZ", now)
+    date_stamp = time.strftime("%Y%m%d", now)
+    headers = {
+        "host": host,
+        "x-amz-content-sha256": "UNSIGNED-PAYLOAD",
+        "x-amz-date": amz_date,
+    }
+    signed = ";".join(sorted(headers))
+    canonical = "PUT\n" + path + "\n\n" + "".join(
+        f"{k}:{headers[k]}\n" for k in sorted(headers)) + "\n" + signed + "\nUNSIGNED-PAYLOAD"
+    scope = f"{date_stamp}/auto/s3/aws4_request"
+    to_sign = "AWS4-HMAC-SHA256\n" + amz_date + "\n" + scope + "\n" + \
+        hashlib.sha256(canonical.encode()).hexdigest()
+
+    def _hmac(key_bytes, msg):
+        return hmac.new(key_bytes, msg.encode(), hashlib.sha256).digest()
+
+    k = _hmac(("AWS4" + CFG["r2_secret_key"]).encode(), date_stamp)
+    k = _hmac(k, "auto")
+    k = _hmac(k, "s3")
+    k = _hmac(k, "aws4_request")
+    headers["Authorization"] = (
+        f"AWS4-HMAC-SHA256 Credential={CFG['r2_access_key']}/{scope}, "
+        f"SignedHeaders={signed}, Signature={hmac.new(k, to_sign.encode(), hashlib.sha256).hexdigest()}"
+    )
+    size = os.path.getsize(local_path)
+    conn_cls = http.client.HTTPSConnection if ep.scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(host, timeout=120)
+    try:
+        with open(local_path, "rb") as f:
+            conn.request("PUT", path, body=f, headers={**headers, "Content-Length": str(size)})
+            res = conn.getresponse()
+            res.read()
+            if res.status >= 300:
+                raise RuntimeError(f"R2 PUT {res.status}")
+    finally:
+        conn.close()
+
+
+def create_snapshot_for(user, note, kind="manual"):
+    """Pause -> tar (optionally openssl-encrypted) -> record -> evict old
+    -> best-effort R2 upload. Returns (snapshot_id, name, size)."""
     cname, vname = user["container"], user["volume"]
     if not cname or not vname:
-        return send_json(handler, {"error": "no desktop yet"}, 409)
+        raise RuntimeError("no desktop yet")
     state = sync_container_state(user)
     was_running = state == "running"
+    name = snap_name()
+    encrypted = bool(CFG["backup_passphrase"])
+    ext = ".tgz.enc" if encrypted else ".tgz"
+    dest = f"/backup/{user['id']}/{name}{ext}"
+    # A failed run must not leave a partial tarball behind: it has no db
+    # row, so eviction would never reclaim its disk.
+    if encrypted:
+        cmd = (
+            f"mkdir -p /backup/{user['id']} && "
+            f"tar czf /tmp/snap.tgz -C /data . && "
+            f"openssl enc -aes-256-cbc -salt -pbkdf2 -pass env:SNAP_PASS "
+            f"-in /tmp/snap.tgz -out {dest} && "
+            f"rm -f /tmp/snap.tgz && stat -c %s {dest} || {{ rm -f {dest}; exit 1; }}"
+        )
+        env = [f"SNAP_PASS={CFG['backup_passphrase']}"]
+    else:
+        cmd = (
+            f"mkdir -p /backup/{user['id']} && "
+            f"tar czf {dest} -C /data . && stat -c %s {dest} || {{ rm -f {dest}; exit 1; }}"
+        )
+        env = None
     try:
         if was_running:
             dock.pause(cname)
-        name = snap_name()
-        out = helper_run_volumes(
-            vname,
-            f"mkdir -p /backup/{user['id']} && "
-            f"tar czf /backup/{user['id']}/{name}.tgz -C /data . && "
-            f"stat -c %s /backup/{user['id']}/{name}.tgz",
-        )
+        out = helper_run_volumes(vname, cmd, env=env)
         size = int(out.strip().splitlines()[-1])
-    except Exception as e:
-        return send_json(handler, {"error": str(e)[:200]}, 502)
     finally:
         if was_running:
             try:
                 dock.unpause(cname)
             except Exception:
                 pass
-    sid = db.run("INSERT INTO snapshots(owner_id,name,size,created_at,note) VALUES (?,?,?,?,?)",
-                 (user["id"], name, size, db.now(), note))
+    sid = db.run("INSERT INTO snapshots(owner_id,name,size,created_at,note,kind) VALUES (?,?,?,?,?,?)",
+                 (user["id"], name, size, db.now(), note, kind))
     # Cap stored snapshots per user: disk-fill via snapshot spam.
     # Delete tarballs too (rows alone wouldn't free disk).
-    old = db.q("SELECT id, name FROM snapshots WHERE owner_id=? ORDER BY id DESC LIMIT -1 OFFSET ?",
-               (user["id"], MAX_SNAPSHOTS_PER_USER))
+    keep = MAX_AUTO_SNAPSHOTS_PER_USER if kind == "auto" else MAX_SNAPSHOTS_PER_USER
+    old = db.q("SELECT id, name FROM snapshots WHERE owner_id=? AND kind=?"
+               " ORDER BY id DESC LIMIT -1 OFFSET ?", (user["id"], kind, keep))
     for row in old:
-        if re.match(r"^snap-[0-9]{8}-[0-9]{6}-[0-9a-f]+$", row["name"] or ""):
-            try:
-                os.remove(os.path.join(CFG["snap_dir"], str(user["id"]), row["name"] + ".tgz"))
-            except OSError:
-                pass
+        if SNAP_NAME_RE.match(row["name"] or ""):
+            for enc in (False, True):
+                try:
+                    os.remove(_snap_path(user["id"], row["name"], enc))
+                except OSError:
+                    pass
         db.run("DELETE FROM snapshots WHERE id=?", (row["id"],))
+    if _r2_configured():
+        try:
+            _s3_put(_snap_path(user["id"], name, encrypted),
+                    f"snapshots/{user['id']}/{name}{ext}")
+        except Exception as e:
+            log(f"r2 upload {name} failed: {e}")
+    return sid, name, size
+
+
+def restore_command(uid, name) -> str:
+    """Shell run by the restore helper. Everything that can fail (missing
+    file, wrong/absent passphrase, corrupt archive) is checked BEFORE the
+    home is wiped: a failed restore must leave the current data intact."""
+    if not SNAP_NAME_RE.match(name or ""):
+        raise ValueError("invalid snapshot name")
+    src = f"/backup/{int(uid)}/{name}"
+    return (
+        "set -e; "
+        f"if [ -f {src}.tgz.enc ]; then "
+        '[ -n "${SNAP_PASS:-}" ] || { echo "snapshot is encrypted: set BACKUP_PASSPHRASE" >&2; exit 1; }; '
+        f"openssl enc -d -aes-256-cbc -salt -pbkdf2 -pass env:SNAP_PASS -in {src}.tgz.enc -out /tmp/snap.tgz; "
+        "arch=/tmp/snap.tgz; "
+        f"elif [ -f {src}.tgz ]; then arch={src}.tgz; "
+        'else echo "snapshot file missing" >&2; exit 1; fi; '
+        'tar tzf "$arch" >/dev/null; '
+        "find /data -mindepth 1 -delete; "
+        'tar xzf "$arch" -C /data'
+    )
+
+
+def auto_snapshot_due(last_created_at, now_ts, hours, last_beat=None, idle_sec=0) -> bool:
+    if not hours or hours <= 0:
+        return False
+    if last_created_at is None:
+        return True
+    if now_ts - last_created_at < hours * 3600:
+        return False
+    # Nothing can have changed if the last snapshot was taken after the
+    # desktop went idle: skip, rather than rotating identical copies over
+    # the distinct history that retention keeps.
+    return last_beat is None or last_beat + idle_sec > last_created_at
+
+
+def net_usage_totals(stats) -> tuple:
+    """(rx_bytes, tx_bytes) summed over a container's networks."""
+    rx = tx = 0
+    for net in ((stats or {}).get("networks") or {}).values():
+        rx += int(net.get("rx_bytes", 0) or 0)
+        tx += int(net.get("tx_bytes", 0) or 0)
+    return rx, tx
+
+
+def net_delta(last: int, current: int) -> int:
+    """Bytes since the previous sample. Docker's counters restart from zero
+    when the container is recreated/restarted (reset, restore, repair):
+    then everything counted so far is new traffic, not a negative delta."""
+    if last < 0:
+        return 0  # first sample only sets the baseline
+    return current - last if current >= last else current
+
+
+def net_over_quota(used) -> bool:
+    return CFG["net_quota_mb"] > 0 and int(used or 0) > CFG["net_quota_mb"] * 1024 * 1024
+
+
+def api_snapshot_create(handler):
+    user = require_user(handler)
+    if not user:
+        return None
+    body = read_json(handler)
+    note = str(body.get("note") or "")[:120]
+    if not user["container"] or not user["volume"]:
+        return send_json(handler, {"error": "no desktop yet"}, 409)
+    try:
+        sid, name, size = create_snapshot_for(user, note)
+    except Exception as e:
+        return send_json(handler, {"error": str(e)[:200]}, 502)
     audit(user["id"], user["username"], "snapshot.create", name, handler)
     return send_json(handler, {"id": sid, "name": name, "size": size}, 201)
 
@@ -876,20 +1313,30 @@ def api_snapshot_restore(handler, sid):
     if not snap:
         return send_json(handler, {"error": "snapshot not found"}, 404)
     cname, vname = user["container"], user["volume"]
+    if not cname or not vname:
+        return send_json(handler, {"error": "no desktop yet"}, 409)
+    try:
+        cmd = restore_command(user["id"], snap["name"])
+    except ValueError as e:
+        return send_json(handler, {"error": str(e)}, 400)
     try:
         try:
             dock.unpause(cname)
         except Exception:
             pass
         dock.stop(cname)
-        helper_run_volumes(
-            vname,
-            f"rm -rf /data/* /data/.[!.]* 2>/dev/null; "
-            f"tar xzf /backup/{user['id']}/{snap['name']}.tgz -C /data",
-        )
-        dock.start(cname)
+        try:
+            helper_run_volumes(
+                vname, cmd,
+                env=[f"SNAP_PASS={CFG['backup_passphrase']}"] if CFG["backup_passphrase"] else None,
+            )
+        finally:
+            # Boot the desktop either way: on failure the checks above kept
+            # the old home in place, so the user is not left with nothing.
+            dock.start(cname)
         db.run("UPDATE users SET state='running', last_beat=? WHERE id=?", (db.now(), user["id"]))
     except Exception as e:
+        sync_container_state(user)
         return send_json(handler, {"error": str(e)[:200]}, 502)
     audit(user["id"], user["username"], "snapshot.restore", snap["name"], handler)
     return send_json(handler, {"ok": True})
@@ -992,6 +1439,29 @@ def api_share_resolve(handler, token):
     })
 
 
+def api_invites_list(handler):
+    user = require_user(handler)
+    if not user:
+        return None
+    if not user["is_admin"]:
+        return send_json(handler, {"error": "admin only"}, 403)
+    rows = db.q("SELECT code,used_by,created_at,used_at FROM invites ORDER BY created_at DESC")
+    return send_json(handler, {"invites": rows, "required": CFG["require_invite"]})
+
+
+def api_invite_create(handler):
+    user = require_user(handler)
+    if not user:
+        return None
+    if not user["is_admin"]:
+        return send_json(handler, {"error": "admin only"}, 403)
+    code = "ydi_" + secrets.token_hex(8)
+    db.run("INSERT INTO invites(code,created_by,created_at) VALUES (?,?,?)",
+           (code, user["id"], db.now()))
+    audit(user["id"], user["username"], "invite.create", code[:12] + "…", handler)
+    return send_json(handler, {"code": code}, 201)
+
+
 def api_audit(handler):
     user = require_user(handler)
     if not user:
@@ -1065,6 +1535,10 @@ class Handler(BaseHTTPRequestHandler):
             return api_share_revoke(self, m.group(1))
         if m and self.command == "GET":
             return api_share_resolve(self, m.group(1))
+        if path == "/c/api/invites" and self.command == "GET":
+            return api_invites_list(self)
+        if path == "/c/api/invites" and self.command == "POST":
+            return api_invite_create(self)
         if path == "/c/api/audit":
             return api_audit(self)
         return send_json(self, {"error": "unknown route"}, 404)
@@ -1103,7 +1577,11 @@ class Handler(BaseHTTPRequestHandler):
                             port, upath)
         return proxy_http(self, username, mode, port, upath)
 
-    def do_GET(self):
+    def send_response(self, code, message=None):
+        self._responded = True
+        super().send_response(code, message)
+
+    def _dispatch(self):
         p = urllib.parse.urlparse(self.path).path
         if p == "/c/api/health" or p.startswith("/c/api/"):
             # Public endpoints (health, share resolve) skip auth inside handlers.
@@ -1111,6 +1589,22 @@ class Handler(BaseHTTPRequestHandler):
         if p.startswith("/u/"):
             return self._route_proxy()
         return send_json(self, {"error": "unknown route"}, 404)
+
+    def do_GET(self):
+        # An unexpected error (db constraint, docker hiccup) must still
+        # answer: an uncaught exception just drops the connection.
+        try:
+            return self._dispatch()
+        except Exception as e:
+            log(f"error: {self.command} {urllib.parse.urlparse(self.path).path}: "
+                f"{type(e).__name__}: {e}")
+            self.close_connection = True
+            if not getattr(self, "_responded", False):
+                try:
+                    send_json(self, {"error": "internal error"}, 500)
+                except OSError:
+                    pass
+            return None
 
     def do_POST(self):
         return self.do_GET()
@@ -1130,26 +1624,75 @@ class Handler(BaseHTTPRequestHandler):
 
 # ---------- idle sweeper ----------
 
+def _system_audit(action, target):
+    # No request (handler) here: actor is the system itself.
+    db.run("INSERT INTO audit(actor_name,action,target,created_at) VALUES (?,?,?,?)",
+           ("system", action, target, db.now()))
+
+
+def sweep_idle():
+    cutoff = db.now() - CFG["idle_minutes"] * 60
+    for u in db.q("SELECT * FROM users WHERE state='running' AND last_beat < ?", (cutoff,)):
+        try:
+            dock.pause(container_name(u["username"]))
+            db.run("UPDATE users SET state='paused' WHERE id=?", (u["id"],))
+            _system_audit("desktop.suspend-idle", container_name(u["username"]))
+            log(f"sweeper: suspended {u['username']} (idle)")
+        except Exception as e:
+            # Stale db state (container stopped/removed): resync so the
+            # same failure is not retried every sweep.
+            sync_container_state(u)
+            log(f"sweeper: suspend {u['username']} failed: {e}")
+
+
+def sweep_auto_snapshots():
+    for u in db.q("SELECT * FROM users WHERE container IS NOT NULL"):
+        try:
+            last = db.q("SELECT MAX(created_at) AS m FROM snapshots WHERE owner_id=?",
+                        (u["id"],), one=True)
+            if auto_snapshot_due(last["m"] if last else None, db.now(),
+                                 CFG["auto_snapshot_hours"], u["last_beat"],
+                                 CFG["idle_minutes"] * 60 + CFG["sweep_sec"]):
+                create_snapshot_for(u, "auto", kind="auto")
+                _system_audit("snapshot.auto", container_name(u["username"]))
+                log(f"sweeper: auto-snapshot {u['username']}")
+        except Exception as e:
+            log(f"sweeper: auto-snapshot {u['username']} failed: {e}")
+
+
+def sweep_bandwidth():
+    # Accumulate container rx+tx; over quota pauses the desktop (graceful
+    # degradation: the owner resumes, which starts a new cycle).
+    for u in db.q("SELECT * FROM users WHERE state='running'"):
+        try:
+            rx, tx = net_usage_totals(dock.stats(container_name(u["username"])))
+            used = int(u["net_used_bytes"] or 0)
+            used += net_delta(int(u["net_last_rx"]), rx) + net_delta(int(u["net_last_tx"]), tx)
+            db.run("UPDATE users SET net_used_bytes=?, net_last_rx=?, net_last_tx=? WHERE id=?",
+                   (used, rx, tx, u["id"]))
+            if net_over_quota(used):
+                dock.pause(container_name(u["username"]))
+                db.run("UPDATE users SET state='paused' WHERE id=?", (u["id"],))
+                _system_audit("desktop.suspend-bandwidth", container_name(u["username"]))
+                log(f"sweeper: bandwidth quota reached for {u['username']}")
+        except Exception as e:
+            log(f"sweeper: bandwidth {u['username']} failed: {e}")
+
+
 def sweeper():
     while True:
         try:
             time.sleep(CFG["sweep_sec"])
-            cutoff = db.now() - CFG["idle_minutes"] * 60
-            for u in db.q("SELECT * FROM users WHERE state='running' AND last_beat < ?", (cutoff,)):
-                try:
-                    dock.pause(container_name(u["username"]))
-                    db.run("UPDATE users SET state='paused' WHERE id=?", (u["id"],))
-                    # system audit entry (no handler available)
-                    db.run("INSERT INTO audit(actor_name,action,target,created_at)"
-                           " VALUES (?,?,?,?)", ("system", "desktop.suspend-idle",
-                                                 container_name(u["username"]), db.now()))
-                    log(f"sweeper: suspended {u['username']} (idle)")
-                except Exception as e:
-                    log(f"sweeper: suspend {u['username']} failed: {e}")
-            # prune expired tickets/sessions, cap audit table
+            sweep_idle()
+            if CFG["auto_snapshot_hours"] > 0:
+                sweep_auto_snapshots()
+            if CFG["net_quota_mb"] > 0:
+                sweep_bandwidth()
+            # prune expired tickets/sessions and rate buckets, cap audit table
             db.run("DELETE FROM sessions WHERE expires_at < ?", (db.now(),))
             db.run("DELETE FROM audit WHERE id NOT IN "
                    "(SELECT id FROM audit ORDER BY id DESC LIMIT 20000)")
+            prune_rate_hits()
         except Exception as e:
             log(f"sweeper error: {e}")
 

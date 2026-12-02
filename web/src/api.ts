@@ -91,6 +91,42 @@ export function audioUrl(path: "out" | "mic"): string {
   return audio(path);
 }
 
+export function videoUrl(path: "cam"): string {
+  // Webcam bridge (browser camera -> Linux virtual camera). Same origin.
+  const proto = window.location.protocol === "https:" ? "wss" : "ws";
+  return `${proto}://${window.location.host}${ctlBase}/video/${path}`;
+}
+
+export async function downloadEntry(entry: FileEntry): Promise<void> {
+  // Files stream as-is; folders arrive as a .tar.gz of the folder. The
+  // browser saves straight to disk (same-origin link, server sends
+  // Content-Disposition): fetching into a Blob first held the whole file
+  // (or folder archive) in tab memory. HEAD surfaces errors up front.
+  const url = api(`/api/download?path=${encodeURIComponent(entry.path)}`);
+  const head = await fetch(url, { method: "HEAD" });
+  if (!head.ok) {
+    throw new Error(head.status === 404 ? "not found" : `download failed (HTTP ${head.status})`);
+  }
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = entry.kind === "dir" ? `${entry.name}.tar.gz` : entry.name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+export interface ManifestEntry {
+  path: string;
+  size: number;
+  mtime: number;
+  sha256: string;
+}
+
+export async function fetchManifest(path: string): Promise<{ path: string; entries: ManifestEntry[] }> {
+  const res = await fetch(api(`/api/manifest?path=${encodeURIComponent(path)}`));
+  return json(res);
+}
+
 export function audioUrlCandidates(path: "out" | "mic"): string[] {
   // `localhost` may resolve to ::1 while the stack listens on IPv4 (or the
   // reverse on odd setups). Try the page's host first, then the twin.

@@ -11,13 +11,23 @@ Target: DaaS for individuals — your PC, anywhere. Linux-only.
 - **Control plane**: signup/login + TOTP 2FA, one container per user,
   idle suspend/resume, volume snapshots + factory reset, view/control share
   links (view-only protocol-enforced), audit log.
+- Hardening: login/register rate limiting, optional `Secure` cookies,
+  single-use invite codes, no passwordless sudo in the desktop image.
+- Automatic snapshots with optional openssl encryption and R2 upload.
+- Binary download (files and folders as .tar.gz) plus a hash manifest
+  for sync tooling; pasted files land on the remote Desktop.
+- Virtual PDF printer (user-mode CUPS, prints to ~/PDF) and a webcam
+  bridge (browser camera -> v4l2loopback, host setup in docs/WEBCAM.md).
+- Quotas: memory/CPU at create time, disk quota on uploads, and
+  metered bandwidth with pause-at-cap.
 
 ## Phase 1 — Accounts & sessions (demo → product)
 
 - [x] Signup/login + 2FA, one container per user from this image.
 - [ ] Per-user subdomains (`user.<domain>`) via reverse proxy + tunnel.
 - [x] Idle suspend/resume (the margin lever — idle desktops must freeze).
-- [ ] Remove passwordless sudo; auth on the file API.
+- [x] Remove passwordless sudo (desktop image ships no sudo at all).
+- [ ] Auth on the file API (today: network isolation + Host/Origin guard).
 
 ## Phase 2 — Feels like my PC
 

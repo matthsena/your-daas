@@ -54,6 +54,13 @@ def init(path: str):
               created_at INTEGER NOT NULL,
               note TEXT NOT NULL DEFAULT ''
             );
+            CREATE TABLE IF NOT EXISTS invites(
+              code TEXT PRIMARY KEY,
+              created_by INTEGER,
+              used_by INTEGER,
+              created_at INTEGER NOT NULL,
+              used_at INTEGER
+            );
             CREATE TABLE IF NOT EXISTS audit(
               id INTEGER PRIMARY KEY,
               actor_id INTEGER,
@@ -66,7 +73,34 @@ def init(path: str):
             );
             """
         )
+        # Columns added after the first release: migrate older databases.
+        for table, columns in _MIGRATIONS:
+            have = {r[1] for r in _db.execute(f"PRAGMA table_info({table})")}
+            for name, decl in columns:
+                if name not in have:
+                    _db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
     return _db
+
+
+_MIGRATIONS = (
+    ("users", (
+        ("net_used_bytes", "INTEGER NOT NULL DEFAULT 0"),
+        ("net_last_rx", "INTEGER NOT NULL DEFAULT -1"),
+        ("net_last_tx", "INTEGER NOT NULL DEFAULT -1"),
+    )),
+    # 'manual' | 'auto': automatic snapshots rotate among themselves and
+    # never evict the ones the user took on purpose.
+    ("snapshots", (
+        ("kind", "TEXT NOT NULL DEFAULT 'manual'"),
+    )),
+)
+
+
+def transaction():
+    """Lock held across a read-check-write sequence (e.g. claiming a
+    single-use invite) so concurrent requests cannot interleave. It is the
+    same re-entrant lock q()/run() take, so they work inside it."""
+    return _lock
 
 
 def q(sql, args=(), one=False):

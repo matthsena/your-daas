@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Minimal file API for the computer. Localhost only, no auth.
 
+Requests must pass yd_guard (Host + Origin): this API has no auth, so a
+random web page in the user's browser must not be able to drive it.
+
 GET  /api/health -> {"ok": true}
 GET  /api/files?path=/home/user -> {"path":..., "entries":[{"name","path","kind":"file"|"dir","size"}]}
 GET  /api/file?path=... -> {"path":..., "content": "..."} (text up to 512KB)
+GET  /api/download?path=... -> raw file bytes, or a folder streamed as .tar.gz
+GET  /api/manifest?path=... -> {"path", "entries":[{"path","size","mtime","sha256"}], "truncated"}
 POST /api/mkdir {"path": "..."} -> {"ok": true}
 POST /api/upload?path=/home/user/Desktop/a/b.png (raw bytes, max 1GB) -> {"ok": true}
 GET  /api/audio/devices -> {"sinks":[...], "sources":[...]} (name, description, volume, mute, default)
@@ -19,15 +24,24 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import stat
 import subprocess
+import sys
+import tarfile
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from yd_guard import origin_allowed, request_allowed  # noqa: E402
 
 HOME = os.environ.get("HOME", "/home/user")
 MAX_TEXT_BYTES = 512 * 1024
 MAX_UPLOAD_BYTES = 1024 * 1024 * 1024
 MAX_CLIP_TEXT_BYTES = 1024 * 1024
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_MANIFEST_ENTRIES = 10000
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 NAME_RE = re.compile(r"^[A-Za-z0-9_.@-]+$")
@@ -113,6 +127,62 @@ def safe_path(raw: str) -> str:
     if target != base and not target.startswith(base + os.sep):
         raise ValueError("outside home")
     return target
+
+
+_usage_cache = {"at": 0.0, "bytes": 0}
+
+
+def home_usage_bytes() -> int:
+    """Total size of HOME (cached briefly; walks can be slow on big homes).
+    lstat: a symlink to a big file elsewhere does not count against it."""
+    now = time.time()
+    if now - _usage_cache["at"] < 15:
+        return _usage_cache["bytes"]
+    total = 0
+    for root, _dirs, files in os.walk(os.path.realpath(HOME)):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_size
+            except OSError:
+                continue
+    _usage_cache.update(at=now, bytes=total)
+    return total
+
+
+def quota_exceeded(incoming: int) -> bool:
+    try:
+        quota = int(os.environ.get("YD_HOME_QUOTA_BYTES") or 0)
+    except ValueError:
+        quota = 0
+    return quota > 0 and home_usage_bytes() + incoming > quota
+
+
+def sha256_of(path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def tar_tree(tf, root, arcroot):
+    """tarfile.add(recursive) that skips what this user cannot read (or
+    what vanished) instead of aborting an archive that is already
+    streaming. tarfile opens a file before writing its header, so a
+    skipped entry leaves no trace in the stream. Symlinks stay links."""
+    stack = [(root, arcroot)]
+    while stack:
+        path, arc = stack.pop()
+        try:
+            tf.add(path, arcname=arc, recursive=False)
+            if os.path.isdir(path) and not os.path.islink(path):
+                names = sorted(os.listdir(path), reverse=True)  # popped in order
+                stack.extend((os.path.join(path, n), f"{arc}/{n}") for n in names)
+        except (PermissionError, FileNotFoundError):
+            continue
 
 
 def xclip(*args, data=None, timeout=10):
@@ -217,12 +287,20 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def send_cors(self):
+        # Only loopback pages (the local dev stack, the viewer probing this
+        # port) may read responses cross-origin; never "*".
+        origin = self.headers.get("Origin")
+        if origin and origin_allowed(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+
     def send_json(self, obj, status=200):
         body = json.dumps(obj).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_cors()
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
@@ -233,18 +311,27 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_cors()
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def guard(self) -> bool:
+        if request_allowed(self.headers):
+            return True
+        self.send_json({"error": "forbidden origin"}, 403)
+        return False
+
     def do_OPTIONS(self):
-        self.send_json({})
+        if self.guard():
+            self.send_json({})
 
     def do_HEAD(self):
         self.do_GET()
 
     def do_GET(self):
+        if not self.guard():
+            return None
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
         if parsed.path == "/api/health":
@@ -260,9 +347,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": "invalid path"}, 400)
             entries = []
             for name in names:
-                if name.startswith(".") and name not in (".browser-profiles",):
-                    # show hidden files except cache noise
-                    pass
                 full = os.path.join(target, name)
                 try:
                     st = os.stat(full)
@@ -282,6 +366,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": "path required"}, 400)
             try:
                 target = safe_path(raw)
+                if os.path.exists(target) and not os.path.isfile(target):
+                    raise ValueError("not a regular file")  # FIFOs would block forever
                 size = os.path.getsize(target)
                 if size > MAX_TEXT_BYTES:
                     return self.send_json({"error": "file too large (512KB max)"}, 413)
@@ -294,6 +380,10 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as e:
                 return self.send_json({"error": str(e)}, 500)
             return self.send_json({"path": target, "content": content})
+        if parsed.path == "/api/download":
+            return self.handle_download(parsed)
+        if parsed.path == "/api/manifest":
+            return self.handle_manifest(parsed)
         if parsed.path == "/api/audio/devices":
             try:
                 return self.send_json(audio_devices())
@@ -313,6 +403,99 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": str(e)}, 500)
         return self.send_json({"error": "unknown route"}, 404)
 
+    def handle_download(self, parsed):
+        qs = parse_qs(parsed.query)
+        raw = (qs.get("path") or [""])[0]
+        if not raw:
+            return self.send_json({"error": "path required"}, 400)
+        try:
+            target = safe_path(raw)
+        except ValueError:
+            return self.send_json({"error": "invalid path"}, 400)
+        if not os.path.exists(target):
+            return self.send_json({"error": "not found"}, 404)
+        name = os.path.basename(target.rstrip("/")) or "home"
+        is_dir = os.path.isdir(target)
+        if not is_dir and not os.path.isfile(target):
+            return self.send_json({"error": "not a regular file"}, 400)
+        try:
+            size = None if is_dir else os.path.getsize(target)
+            # Open before answering: an unreadable file is a clean error,
+            # not a 200 followed by a cut stream.
+            f = None if is_dir or self.command == "HEAD" else open(target, "rb")
+        except OSError as e:
+            return self.send_json({"error": str(e)}, 500)
+        self.send_response(200)
+        if is_dir:
+            self.send_header("Content-Type", "application/gzip")
+            self.send_header("Content-Disposition",
+                             f"attachment; filename*=UTF-8''{quote(name + '.tar.gz')}")
+            self.close_connection = True  # streamed: length unknown, EOF ends it
+        else:
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(name)}")
+        self.send_cors()
+        self.end_headers()
+        if self.command == "HEAD":
+            return None
+        # Headers are out: from here a failure can only cut the stream
+        # (writing a JSON error now would corrupt the body).
+        try:
+            if is_dir:
+                with tarfile.open(fileobj=self.wfile, mode="w|gz") as tf:
+                    tar_tree(tf, target, name)
+                return None
+            with f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except OSError:
+            self.close_connection = True
+        return None
+
+    def handle_manifest(self, parsed):
+        qs = parse_qs(parsed.query)
+        raw = (qs.get("path") or [HOME])[0]
+        try:
+            target = safe_path(raw)
+        except ValueError:
+            return self.send_json({"error": "invalid path"}, 400)
+        if not os.path.exists(target):
+            return self.send_json({"error": "not found"}, 404)
+        entries = []
+
+        def add(full):
+            # Regular files only: a symlink would hash (and leak the size
+            # of) whatever it points to, inside the jail or not.
+            try:
+                st = os.lstat(full)
+                if not stat.S_ISREG(st.st_mode):
+                    return
+                entries.append({
+                    "path": full, "size": st.st_size,
+                    "mtime": int(st.st_mtime), "sha256": sha256_of(full),
+                })
+            except OSError:
+                pass
+
+        truncated = False
+        if os.path.isfile(target):
+            add(target)
+        else:
+            for root, dirs, files in os.walk(target):
+                dirs.sort()
+                for name in sorted(files):
+                    if len(entries) >= MAX_MANIFEST_ENTRIES:
+                        truncated = True
+                        break
+                    add(os.path.join(root, name))
+                if truncated:
+                    break  # stop walking too, not just this directory
+        return self.send_json({"path": target, "entries": entries, "truncated": truncated})
+
     def handle_upload(self, parsed, length):
         # Streams straight from the socket (never buffers the whole file).
         qs = parse_qs(parsed.query)
@@ -323,14 +506,22 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "empty body"}, 400)
         if length > MAX_UPLOAD_BYTES:
             return self.send_json({"error": "file too large (1GB max)"}, 413)
+        if quota_exceeded(length):
+            return self.send_json({"error": "disk quota exceeded"}, 413)
         try:
             # safe_path resolves relative paths under HOME and rejects
             # anything escaping it (never silently strip ".." segments).
             target = safe_path(dest)
             if target == os.path.realpath(HOME):
                 raise ValueError("invalid path")
+        except ValueError:
+            return self.send_json({"error": "invalid path"}, 400)
+        # Write to a temp name and rename at the end: an interrupted upload
+        # must not truncate an existing file or leave half a file behind.
+        part = f"{target}.yd-part-{secrets.token_hex(4)}"
+        try:
             os.makedirs(os.path.dirname(target), exist_ok=True)
-            with open(target, "wb") as f:
+            with open(part, "wb") as f:
                 remaining = length
                 while remaining > 0:
                     chunk = self.rfile.read(min(65536, remaining))
@@ -338,13 +529,22 @@ class Handler(BaseHTTPRequestHandler):
                         break
                     f.write(chunk)
                     remaining -= len(chunk)
-        except ValueError:
-            return self.send_json({"error": "invalid path"}, 400)
+            if remaining:
+                os.remove(part)
+                return self.send_json({"error": "incomplete upload"}, 400)
+            os.replace(part, target)
         except OSError as e:
+            try:
+                os.remove(part)
+            except OSError:
+                pass
             return self.send_json({"error": str(e)}, 500)
+        _usage_cache["bytes"] += length  # count it before the next rescan
         return self.send_json({"ok": True, "path": target})
 
     def do_POST(self):
+        if not self.guard():
+            return None
         parsed = urlparse(self.path)
         try:
             length = int(self.headers.get("Content-Length") or 0)

@@ -5,6 +5,7 @@ export function Login({ onDone }: { onDone: () => void }) {
   const [mode, setMode] = useState<"login" | "register">("login");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [invite, setInvite] = useState("");
   const [code, setCode] = useState("");
   const [ticket, setTicket] = useState<string | null>(null);
   const [secret, setSecret] = useState<string | null>(null);
@@ -16,7 +17,7 @@ export function Login({ onDone }: { onDone: () => void }) {
     setError(null);
     setBusy(true);
     try {
-      const out = await register(username.trim().toLowerCase(), password);
+      const out = await register(username.trim().toLowerCase(), password, invite.trim());
       setSecret(out.totp_secret);
       setOtpauth(out.otpauth_url);
       setMode("login");
@@ -48,7 +49,12 @@ export function Login({ onDone }: { onDone: () => void }) {
       await loginStep2(ticket, code);
       onDone();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "invalid code");
+      // The server burns the ticket on any attempt (no TOTP brute force):
+      // retrying the same ticket can only fail, so restart at the password.
+      setTicket(null);
+      setCode("");
+      const msg = e instanceof Error ? e.message : "invalid code";
+      setError(`${msg} — sign in again`);
     } finally {
       setBusy(false);
     }
@@ -85,6 +91,10 @@ export function Login({ onDone }: { onDone: () => void }) {
               <span>Password (min 8 chars)</span>
               <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="new-password" />
             </label>
+            <label className="field">
+              <span>Invite code (when required)</span>
+              <input value={invite} onChange={(e) => setInvite(e.target.value)} autoComplete="off" placeholder="ydi_…" />
+            </label>
             <button type="button" disabled={busy || !username || !password} onClick={() => void submitRegister()}>
               Create account + desktop
             </button>
@@ -100,6 +110,7 @@ export function Login({ onDone }: { onDone: () => void }) {
                 inputMode="numeric"
                 autoComplete="one-time-code"
                 placeholder="123456"
+                onKeyDown={(e) => { if (e.key === "Enter" && code) void submitTotp(); }}
               />
             </label>
             <button type="button" disabled={busy || !code} onClick={() => void submitTotp()}>
