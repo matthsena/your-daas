@@ -1,0 +1,2 @@
+# Rust build output (can be gigabytes); the image builds the agent itself.
+agent/target

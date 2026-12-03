@@ -6,7 +6,9 @@
 #
 #   ./deploy/r2-backup.sh backup            # yourdaas-home-<utc>.tgz -> R2
 #   ./deploy/r2-backup.sh restore <key>     # R2 key -> yourdaas-home (volume must exist)
-set -uo pipefail
+# -e: a failed tar/encrypt/upload must fail the run (cron sees the error)
+# instead of printing "backed up" over a missing or partial archive.
+set -euo pipefail
 
 VOLUME="${VOLUME:-yourdaas-home}"
 
@@ -33,6 +35,14 @@ case "$cmd" in
     tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' EXIT
     docker run --rm -v "${VOLUME}:/data:ro" -v "${tmp}:/out" \
       debian:bookworm-slim tar czf "/out/${file}" -C /data .
+    # Optional at-rest encryption: BACKUP_PASSPHRASE turns the upload into
+    # an openssl AES-256 tarball (.tgz.enc); restore detects the suffix.
+    if [[ -n "${BACKUP_PASSPHRASE:-}" ]]; then
+      BACKUP_PASSPHRASE="$BACKUP_PASSPHRASE" openssl enc -aes-256-cbc -salt -pbkdf2 \
+        -pass env:BACKUP_PASSPHRASE -in "${tmp}/${file}" -out "${tmp}/${file}.enc"
+      rm -f "${tmp}/${file}"
+      file="${file}.enc"
+    fi
     r2 cp "${tmp}/${file}" "s3://${R2_BUCKET}/backups/${file}"
     echo "backed up: backups/${file}"
     ;;
@@ -41,6 +51,12 @@ case "$cmd" in
     [[ -n "$key" ]] || { echo "usage: $0 restore <r2-key>" >&2; exit 1; }
     tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' EXIT
     r2 cp "s3://${R2_BUCKET}/${key}" "${tmp}/restore.tgz"
+    if [[ "$key" == *.enc ]]; then
+      [[ -n "${BACKUP_PASSPHRASE:-}" ]] || { echo "missing env: BACKUP_PASSPHRASE" >&2; exit 1; }
+      BACKUP_PASSPHRASE="$BACKUP_PASSPHRASE" openssl enc -d -aes-256-cbc -salt -pbkdf2 \
+        -pass env:BACKUP_PASSPHRASE -in "${tmp}/restore.tgz" -out "${tmp}/restore.plain.tgz"
+      mv "${tmp}/restore.plain.tgz" "${tmp}/restore.tgz"
+    fi
     docker volume inspect "$VOLUME" >/dev/null 2>&1 || docker volume create "$VOLUME" >/dev/null
     docker run --rm -v "${VOLUME}:/data" -v "${tmp}:/in" \
       debian:bookworm-slim tar xzf /in/restore.tgz -C /data

@@ -32,7 +32,7 @@ docker compose down -v && docker compose up --build -d   # wipes home volume
 
 ## How it works (30 seconds)
 
-One container runs an X server (Xvfb), a full XFCE session, and x11vnc; `websockify` bridges VNC to WebSocket and noVNC renders it in the browser. A tiny Python file API (jailed to the user's home) powers the Files tab. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+One container runs an X server (Xvfb), a full XFCE session, and x11vnc. A small Rust agent bridges VNC to WebSocket (noVNC renders it in the browser), serves the file API jailed to the user's home (Files tab), and carries audio and webcam. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Production topology
 

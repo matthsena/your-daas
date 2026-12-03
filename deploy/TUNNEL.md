@@ -13,9 +13,11 @@ cp .env.example .env   # then set TUNNEL_TOKEN from the Zero Trust dashboard
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 ```
 
-The prod overlay removes every published port. If the tunnel drops, the
-desktop is unreachable from the outside — that fail-closed behavior is
-intentional.
+The prod overlay removes every published port, turns on `Secure`
+cookies, and does not start the legacy single-user desktop (it has no
+login; its nginx routes fail closed). Every desktop goes through the
+control plane's login. If the tunnel drops, desktops are unreachable from
+the outside — that fail-closed behavior is intentional.
 
 ## 2. Access policy (do this before sharing the URL)
 
@@ -23,9 +25,11 @@ Zero Trust → Access → application for your hostname:
 
 - Allow: your email(s), and any IdP you already use (Google/GitHub).
 - Require: 2FA / Warp posture if available.
-- Session lifetime: short (24h) while there is no in-product auth.
+- Session lifetime: short (24h).
 
-Until built-in auth ships, this Access policy **is** the login screen.
+The app has its own login (password + TOTP); Access is defense in depth
+in front of it. If you open the app to people outside your Access
+policy, set `REQUIRE_INVITE=1` so only invited users can register.
 
 ## 3. DNS
 
@@ -36,6 +40,7 @@ outbound HTTPS.
 ## 4. Pre-launch checklist
 
 - [ ] `SECURITY.md` posture reviewed (no passwordless sudo in prod images).
-- [ ] File API reachable only via the internal network (prod overlay) or Access-gated.
+- [ ] `REQUIRE_INVITE=1` (or Access) before the URL reaches anyone else.
+- [ ] `BACKUP_PASSPHRASE` set and stored outside the host (encrypted snapshots).
 - [ ] Backups running (`deploy/r2-backup.sh` on cron) and a restore tested.
 - [ ] Tunnel token rotated into the host `.env`, never in git/screenshots.

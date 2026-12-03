@@ -7,6 +7,32 @@ export LANG="${LANG:-C.UTF-8}"
 export LC_ALL="${LC_ALL:-C.UTF-8}"
 USER_HOME="$HOME"
 mkdir -p "$USER_HOME" /tmp/yourdaas /tmp/.X11-unix
+
+# The control plane's per-desktop secret is meant for the agent alone: keep
+# it out of the session's environment, which every desktop app inherits.
+AGENT_TOKEN="${YD_AGENT_TOKEN:-}"
+unset YD_AGENT_TOKEN
+
+# This script is PID 1, and PID 1 ignores SIGTERM unless it handles it:
+# `docker stop` (idle cold stop, restore, reset) would wait out its timeout
+# and SIGKILL the session. Pass the signal on so apps exit cleanly (Brave
+# saves its session), then leave; the kernel reaps whatever is left.
+on_term() {
+  trap - TERM INT
+  kill -TERM -1 2>/dev/null
+  for _ in $(seq 1 25); do
+    alive=0
+    for p in /proc/[0-9]*; do
+      [[ "${p#/proc/}" == "$$" ]] && continue
+      [[ "$(cut -d' ' -f3 "$p/stat" 2>/dev/null)" == "Z" ]] && continue
+      [[ -e "$p/stat" ]] && alive=1 && break
+    done
+    [[ "$alive" -eq 0 ]] && break
+    sleep 0.2
+  done
+  exit 0
+}
+trap on_term TERM INT
 cd "$USER_HOME"
 
 rm -f /tmp/.X1-lock /tmp/.X11-unix/X1
@@ -58,6 +84,53 @@ pactl load-module module-null-sink sink_name=yd_mic sink_properties=device.descr
 pactl load-module module-remap-source master=yd_mic.monitor source_name=yd_mic_in source_properties=device.description=YourDaaS_Microphone >/dev/null || true
 pactl set-default-source yd_mic_in >/dev/null || true
 
+# Virtual PDF printer "PDF": an unprivileged cupsd (no root or systemd at
+# runtime) whose yourdaas-pdf backend saves every job as a PDF in ~/PDF.
+# Config and spool are ephemeral (service tmp dir), rebuilt every boot.
+if command -v cupsd >/dev/null 2>&1 && [[ -x /usr/lib/cups/backend/yourdaas-pdf ]]; then
+  CUPS_DIR=/tmp/yourdaas/cups
+  mkdir -p "$CUPS_DIR/cache" "$CUPS_DIR/spool/tmp" "$CUPS_DIR/log" "$USER_HOME/PDF"
+  cat > "$CUPS_DIR/cups-files.conf" <<CONF
+ServerRoot $CUPS_DIR
+StateDir $CUPS_DIR
+CacheDir $CUPS_DIR/cache
+RequestRoot $CUPS_DIR/spool
+TempDir $CUPS_DIR/spool/tmp
+ErrorLog $CUPS_DIR/log/error_log
+AccessLog $CUPS_DIR/log/access_log
+PageLog $CUPS_DIR/log/page_log
+Printcap $CUPS_DIR/printcap
+SystemGroup $(id -gn)
+CONF
+  cat > "$CUPS_DIR/cupsd.conf" <<'CONF'
+Listen localhost:631
+Browsing Off
+WebInterface No
+DefaultAuthType None
+LogLevel warn
+<Location />
+  Order allow,deny
+  Allow localhost
+</Location>
+<Policy default>
+  <Limit All>
+    Order allow,deny
+    Allow localhost
+  </Limit>
+</Policy>
+CONF
+  cupsd -f -c "$CUPS_DIR/cupsd.conf" -s "$CUPS_DIR/cups-files.conf" >/tmp/yourdaas/cupsd.log 2>&1 &
+  # Register the queue once the scheduler answers, off the boot path.
+  (
+    for _ in $(seq 1 100); do
+      lpstat -r 2>/dev/null | grep -q "is running" && break
+      sleep 0.1
+    done
+    lpadmin -p PDF -E -v yourdaas-pdf:/ -P /usr/share/cups/model/yourdaas-pdf.ppd \
+      -D "Save as PDF (~/PDF)" && lpadmin -d PDF
+  ) >/tmp/yourdaas/lpadmin.log 2>&1 &
+fi
+
 # Full XFCE session (wm + panel + desktop) on the persistent HOME.
 xfce4-session >/tmp/yourdaas/xfce.log 2>&1 &
 
@@ -107,17 +180,23 @@ x11vnc -display :1 -forever -shared -nopw -listen 127.0.0.1 -rfbport 5900 -xkb -
   -deferupdate 5 -wait 5 -threads \
   >/tmp/yourdaas/x11vnc.log 2>&1 &
 
-NOVNC_ROOT=/usr/share/novnc
-websockify --heartbeat=30 --web="$NOVNC_ROOT" 0.0.0.0:6080 127.0.0.1:5900 \
-  >/tmp/yourdaas/novnc.log 2>&1 &
+# noVNC + VNC relay (6080), file API (7071), audio (7072) and webcam (7073)
+# bridges: one process (computer/agent), every port behind the Host/Origin
+# guard. Restarted if it ever dies, so one crash cannot leave the desktop
+# without its viewer for good.
+(
+  while true; do
+    YD_AGENT_TOKEN="$AGENT_TOKEN" YD_NOVNC_ROOT=/usr/share/novnc yourdaas-agent
+    echo "yourdaas-agent exited ($?), restarting" >&2
+    sleep 1
+  done
+) >/tmp/yourdaas/agent.log 2>&1 &
 
-python3 /usr/local/bin/yourdaas-file-api >/tmp/yourdaas/file-api.log 2>&1 &
-
-AUDIO_PORT="${AUDIO_PORT:-7072}"
-python3 /usr/local/bin/yourdaas-audio-ws >/tmp/yourdaas/audio-ws.log 2>&1 &
-
+# Sleep in the background and wait for it: a foreground sleep would hold
+# the TERM trap until it returned.
 while kill -0 "$XVFB_PID" 2>/dev/null; do
-  sleep 2
+  sleep 2 &
+  wait $!
 done
 echo "Xvfb exited" >&2
 exit 1

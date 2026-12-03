@@ -343,8 +343,17 @@ export function SoundToggle() {
     const refresh = () => void refreshHostDevices();
     navigator.mediaDevices.addEventListener("devicechange", refresh);
     return () => {
+      // Unmount (sign-out, legacy -> login): stop playback and the mic
+      // stream too, not just pending attempts — the sockets outlive the
+      // session cookie otherwise.
       gen.current += 1;
       micGen.current += 1;
+      const out = outRef.current;
+      outRef.current = null;
+      if (out) cleanupOut(out);
+      const mic = micRef.current;
+      micRef.current = null;
+      if (mic) cleanupMic(mic);
       window.removeEventListener("pointerdown", retry);
       window.removeEventListener("keydown", retry);
       window.removeEventListener("yd-gesture", retry);

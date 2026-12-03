@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { listFiles, makeDir, readFile, type FileEntry } from "../api";
+import { downloadEntry, listFiles, makeDir, readFile, type FileEntry } from "../api";
 
 const HOME = "/home/user";
 
@@ -104,6 +104,14 @@ export function FileManager() {
                 <span className="size">
                   {entry.kind === "dir" ? "" : `${(entry.size / 1024).toFixed(1)} KB`}
                 </span>
+              </button>
+              <button
+                type="button"
+                title={entry.kind === "dir" ? "Download folder as .tar.gz" : "Download file"}
+                onClick={() => void downloadEntry(entry).catch((e: unknown) =>
+                  setError(e instanceof Error ? e.message : "download failed"))}
+              >
+                Download
               </button>
             </li>
           ))}
