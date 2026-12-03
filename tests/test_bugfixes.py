@@ -1,6 +1,10 @@
-"""Focused regression tests for control/file-api hardening (stdlib only).
+"""Focused regression tests for the control plane and the computer agent
+(stdlib only).
 
 Run from the repo root:  python3 -m unittest discover -s tests -v
+The computer-side tests drive the real yourdaas-agent binary: build it
+first (cd computer/agent && cargo build --release). Without it they skip,
+unless YD_REQUIRE_AGENT=1 (CI) turns that into a failure.
 """
 
 import http.client
@@ -8,7 +12,9 @@ import http.server
 import importlib.util
 import json
 import os
+import re
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -26,12 +32,59 @@ def _load(name, relpath):
 
 
 sys.path.insert(0, os.path.join(ROOT, "control"))
-# Isolated home for the file API: never walk or write the developer's real
-# home directory (quota checks walk the whole tree).
+# Isolated home for the agent's file API: never walk or write the
+# developer's real home directory (quota checks walk the whole tree).
 os.environ["HOME"] = tempfile.mkdtemp(prefix="yd-home-")
 
 control = _load("yd_control_server", "control/server.py")
-fileapi = _load("yd_file_api", "computer/file-api.py")
+
+AGENT_BIN = os.environ.get("YD_AGENT_BIN") or next(
+    (p for p in (os.path.join(ROOT, "computer/agent/target", kind, "yourdaas-agent")
+                 for kind in ("release", "debug")) if os.path.exists(p)),
+    None,
+)
+
+
+class Agent:
+    """A yourdaas-agent process on ephemeral loopback ports."""
+
+    SERVICES = ("vnc", "file-api", "audio", "video")
+
+    def __init__(self, **env):
+        if not AGENT_BIN:
+            if os.environ.get("YD_REQUIRE_AGENT"):
+                raise RuntimeError("yourdaas-agent is not built")
+            raise unittest.SkipTest("build computer/agent first (cargo build --release)")
+        full = dict(os.environ, YD_BIND="127.0.0.1", YD_VNC_PORT="0",
+                    YD_FILE_API_PORT="0", YD_AUDIO_PORT="0", YD_VIDEO_PORT="0")
+        full.update({k: str(v) for k, v in env.items()})
+        self.proc = subprocess.Popen([AGENT_BIN], env=full, stderr=subprocess.PIPE, text=True)
+        watchdog = threading.Timer(10, self.proc.kill)
+        watchdog.start()
+        self.ports = {}
+        try:
+            while len(self.ports) < len(self.SERVICES):
+                line = self.proc.stderr.readline()
+                if not line:
+                    raise RuntimeError("yourdaas-agent exited during startup")
+                m = re.match(r"yourdaas-agent: (\S+) listening on .*:(\d+)$", line.strip())
+                if m:
+                    self.ports[m.group(1)] = int(m.group(2))
+        finally:
+            watchdog.cancel()
+        # Keep draining stderr so the pipe never fills up.
+        self._drain = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._drain.start()
+
+    def _drain_stderr(self):
+        with self.proc.stderr:
+            for _ in self.proc.stderr:
+                pass
+
+    def stop(self):
+        self.proc.terminate()
+        self.proc.wait(5)
+        self._drain.join(2)
 
 
 def _serve(handler):
@@ -110,12 +163,13 @@ class ControlMethodTests(unittest.TestCase):
 class FileApiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.srv, cls.port = _serve(fileapi.Handler)
+        cls.agent = Agent()
+        cls.port = cls.agent.ports["file-api"]
         cls.home = os.path.realpath(os.environ["HOME"])
 
     @classmethod
     def tearDownClass(cls):
-        cls.srv.shutdown()
+        cls.agent.stop()
 
     def test_head_health_is_not_501_and_has_no_body(self):
         status, body = _req(self.port, "HEAD", "/api/health")
@@ -146,11 +200,47 @@ class FileApiTests(unittest.TestCase):
                          body=b"x")
         self.assertEqual(status, 400)
 
-    def test_safe_path_jail(self):
-        self.assertEqual(fileapi.safe_path("Desktop/a.txt"),
-                         os.path.join(self.home, "Desktop", "a.txt"))
-        with self.assertRaises(ValueError):
-            fileapi.safe_path("/etc/passwd")
+    def test_paths_are_jailed_in_home(self):
+        status, out = _req(self.port, "POST", "/api/mkdir",
+                           body=json.dumps({"path": "Desktop/jail-check"}))
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(out)["path"], os.path.join(self.home, "Desktop", "jail-check"))
+        for path in ("/etc", "../", "Desktop/../../etc"):
+            status, _ = _req(self.port, "GET", f"/api/files?path={path}")
+            self.assertEqual(status, 400, path)
+        status, _ = _req(self.port, "GET", "/api/file?path=/etc/hostname")
+        self.assertEqual(status, 400)
+
+    def test_options_preflight_and_unknown_routes(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("OPTIONS", "/api/upload", headers={"Origin": "http://localhost:5174"})
+            res = conn.getresponse()
+            res.read()
+            self.assertEqual(res.status, 200)
+            self.assertEqual(res.getheader("Access-Control-Allow-Origin"), "http://localhost:5174")
+        finally:
+            conn.close()
+        status, out = _req(self.port, "POST", "/api/health", body=b"{}")
+        self.assertEqual((status, json.loads(out)["error"]), (404, "unknown route"))
+        status, _ = _req(self.port, "GET", "/api/nope")
+        self.assertEqual(status, 404)
+
+    def test_listing_and_text_preview(self):
+        os.makedirs(os.path.join(self.home, "Desktop", "listing", "Sub"), exist_ok=True)
+        with open(os.path.join(self.home, "Desktop", "listing", "b.txt"), "wb") as fh:
+            fh.write(b"line1\r\nline2\xff")
+        status, out = _req(self.port, "GET", f"/api/files?path={self.home}/Desktop/listing")
+        self.assertEqual(status, 200)
+        entries = json.loads(out)["entries"]
+        self.assertEqual([(e["name"], e["kind"]) for e in entries], [("Sub", "dir"), ("b.txt", "file")])
+        status, out = _req(self.port, "GET", "/api/file?path=Desktop/listing/b.txt")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(out)["content"], "line1\nline2\ufffd")
+        status, _ = _req(self.port, "GET", "/api/file?path=Desktop/listing/Sub")
+        self.assertEqual(status, 400)
+        status, _ = _req(self.port, "GET", "/api/file?path=Desktop/listing/missing")
+        self.assertEqual(status, 404)
 
 
 class ControlLogicTests(unittest.TestCase):
@@ -279,13 +369,13 @@ class InviteFlowTests(unittest.TestCase):
 class FileApiTransferTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.srv, cls.port = _serve(fileapi.Handler)
+        cls.agent = Agent()
+        cls.port = cls.agent.ports["file-api"]
         cls.home = os.path.realpath(os.environ["HOME"])
 
     @classmethod
     def tearDownClass(cls):
-        cls.srv.shutdown()
-        os.environ.pop("YD_HOME_QUOTA_BYTES", None)
+        cls.agent.stop()
 
     def test_download_binary_roundtrip(self):
         payload = bytes(range(256)) * 64
@@ -313,16 +403,54 @@ class FileApiTransferTests(unittest.TestCase):
         self.assertEqual(entry["sha256"], hl.sha256(b"A").hexdigest())
 
     def test_disk_quota_blocks_upload(self):
-        fileapi._usage_cache.update(at=0.0, bytes=0)
-        os.environ["YD_HOME_QUOTA_BYTES"] = "10"
+        agent = Agent(YD_HOME_QUOTA_BYTES=10)
         try:
-            st, out = _req(self.port, "POST", "/api/upload?path=Desktop/quota.txt",
+            st, out = _req(agent.ports["file-api"], "POST", "/api/upload?path=Desktop/quota.txt",
                            body=b"x" * 64)
             self.assertEqual(st, 413, out)
             self.assertIn(b"quota", out)
         finally:
-            os.environ.pop("YD_HOME_QUOTA_BYTES", None)
-            fileapi._usage_cache.update(at=0.0, bytes=0)
+            agent.stop()
+        self.assertFalse(os.path.exists(os.path.join(self.home, "Desktop", "quota.txt")))
+
+    def test_head_download_has_length_and_no_body(self):
+        st, _ = _req(self.port, "POST", "/api/upload?path=Desktop/head-check.bin", body=b"z" * 1234)
+        self.assertEqual(st, 200)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("HEAD", "/api/download?path=Desktop/head-check.bin")
+            res = conn.getresponse()
+            self.assertEqual(res.status, 200)
+            self.assertEqual(res.getheader("Content-Length"), "1234")
+            self.assertIn("head-check.bin", res.getheader("Content-Disposition"))
+            self.assertEqual(res.read(), b"")
+        finally:
+            conn.close()
+
+    def test_folder_tarball_keeps_symlinks_and_skips_unreadable(self):
+        import io, tarfile as tf_mod
+        folder = os.path.join(self.home, "Desktop", "tar-edge")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "ok.txt"), "wb") as fh:
+            fh.write(b"ok")
+        locked = os.path.join(folder, "locked.txt")
+        with open(locked, "wb") as fh:
+            fh.write(b"no")
+        os.chmod(locked, 0)
+        link = os.path.join(folder, "link")
+        if not os.path.lexists(link):
+            os.symlink("/etc/hostname", link)
+        try:
+            st, body = _req(self.port, "GET", "/api/download?path=Desktop/tar-edge")
+            self.assertEqual(st, 200)
+            members = {m.name: m for m in tf_mod.open(fileobj=io.BytesIO(body), mode="r:gz")}
+            self.assertTrue(members["tar-edge/link"].issym())
+            self.assertEqual(members["tar-edge/link"].linkname, "/etc/hostname")
+            self.assertIn("tar-edge/ok.txt", members)
+            if os.geteuid() != 0:  # root reads everything
+                self.assertNotIn("tar-edge/locked.txt", members)
+        finally:
+            os.chmod(locked, 0o600)
 
 
 
@@ -587,12 +715,13 @@ class ProxyRelayTests(unittest.TestCase):
 class FileApiGuardTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.srv, cls.port = _serve(fileapi.Handler)
+        cls.agent = Agent()
+        cls.port = cls.agent.ports["file-api"]
         cls.home = os.path.realpath(os.environ["HOME"])
 
     @classmethod
     def tearDownClass(cls):
-        cls.srv.shutdown()
+        cls.agent.stop()
 
     def test_foreign_origin_is_refused(self):
         status, _ = _req(self.port, "GET", "/api/files", headers={"Origin": "https://evil.example"})
@@ -659,6 +788,180 @@ class FileApiGuardTests(unittest.TestCase):
             self.assertEqual(names, ["real.txt"])
         finally:
             os.unlink(outside.name)
+
+
+# ---------- agent: noVNC relay, static files, bridges, guard on every port ----------
+
+def _ws_connect(port, path, headers=None):
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    extra = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
+    s.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+               "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+               "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+               + extra + "\r\n").encode())
+    f = s.makefile("rb")
+    head = b""
+    while b"\r\n\r\n" not in head:
+        c = f.read(1)
+        if not c:
+            break
+        head += c
+    return s, f, head.decode("latin-1")
+
+
+def _ws_frame(f):
+    hdr = control.read_ws_header(f)
+    if hdr is None:
+        return None, None
+    return hdr[1], control._read_exact(f, hdr[2])
+
+
+def _ws_close_code(f):
+    while True:
+        op, payload = _ws_frame(f)
+        if op is None:
+            return None
+        if op == 0x8:
+            return int.from_bytes(payload[:2], "big") if len(payload) >= 2 else 1005
+
+
+class _FakeVnc:
+    """Stands in for x11vnc: greets, then echoes every chunk reversed."""
+
+    def __init__(self):
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._one, args=(conn,), daemon=True).start()
+
+    def _one(self, conn):
+        try:
+            conn.sendall(b"RFB 003.008\n")
+            while True:
+                data = conn.recv(65536)
+                if not data:
+                    break
+                conn.sendall(data[::-1])
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+
+class AgentServiceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.vnc = _FakeVnc()
+        cls.root = tempfile.mkdtemp(prefix="yd-novnc-")
+        os.makedirs(os.path.join(cls.root, "core"))
+        with open(os.path.join(cls.root, "core", "rfb.js"), "w") as fh:
+            fh.write("export default 1;\n")
+        with open(os.path.join(cls.root, "yourdaas.html"), "w") as fh:
+            fh.write("<!doctype html>\n")
+        cls.agent = Agent(YD_VNC_TARGET=f"127.0.0.1:{cls.vnc.port}", YD_NOVNC_ROOT=cls.root,
+                          YD_VIDEO_DEVICE=os.path.join(cls.root, "no-video0"))
+        cls.p = cls.agent.ports
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.agent.stop()
+        cls.vnc.sock.close()
+
+    def test_vnc_relay_both_directions(self):
+        s, f, head = _ws_connect(self.p["vnc"], "/websockify", {"Sec-WebSocket-Protocol": "binary"})
+        try:
+            self.assertIn(" 101 ", head.split("\r\n", 1)[0])
+            self.assertIn("sec-websocket-protocol: binary", head.lower())
+            self.assertEqual(_ws_frame(f), (0x2, b"RFB 003.008\n"))
+            s.sendall(control.encode_ws_frame(0x2, b"hello", masked=True))
+            self.assertEqual(_ws_frame(f), (0x2, b"olleh"))
+            s.sendall(control.encode_ws_frame(0x8, (1000).to_bytes(2, "big"), masked=True))
+            self.assertEqual(_ws_close_code(f), 1000)
+        finally:
+            s.close()
+
+    def test_vnc_server_down_closes_1011(self):
+        agent = Agent(YD_VNC_TARGET="127.0.0.1:1")  # nothing listens there
+        try:
+            s, f, head = _ws_connect(agent.ports["vnc"], "/websockify")
+            try:
+                self.assertIn(" 101 ", head.split("\r\n", 1)[0])
+                self.assertEqual(_ws_close_code(f), 1011)
+            finally:
+                s.close()
+        finally:
+            agent.stop()
+
+    def test_static_novnc_files(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.p["vnc"], timeout=5)
+        try:
+            conn.request("GET", "/core/rfb.js")
+            res = conn.getresponse()
+            self.assertEqual((res.status, res.read()), (200, b"export default 1;\n"))
+            self.assertTrue(res.getheader("Content-Type").startswith("text/javascript"))
+            conn.request("GET", "/core/rfb.js", headers={"If-None-Match": res.getheader("ETag")})
+            res = conn.getresponse()
+            res.read()
+            self.assertEqual(res.status, 304)
+        finally:
+            conn.close()
+        for path in ("/../etc/passwd", "/core/%2e%2e/%2e%2e/etc/passwd", "/missing.js"):
+            status, _ = _req(self.p["vnc"], "GET", path)
+            self.assertEqual(status, 404, path)
+        status, _ = _req(self.p["vnc"], "POST", "/yourdaas.html", body=b"x")
+        self.assertEqual(status, 405)
+
+    def test_guard_on_every_port(self):
+        evil = {"Origin": "https://evil.example"}
+        for svc, path in (("vnc", "/yourdaas.html"), ("audio", "/out"), ("video", "/cam")):
+            status, _ = _req(self.p[svc], "GET", path, headers=evil)
+            self.assertEqual(status, 403, svc)
+            status, _ = _req(self.p[svc], "GET", path, headers={"Host": "evil.example"})
+            self.assertEqual(status, 403, svc)
+            s, _f, head = _ws_connect(self.p[svc], path, evil)
+            s.close()
+            self.assertIn(" 403 ", head.split("\r\n", 1)[0], svc)
+
+    def test_bridge_close_codes(self):
+        s, f, head = _ws_connect(self.p["audio"], "/nope")
+        try:
+            self.assertIn(" 101 ", head.split("\r\n", 1)[0])
+            self.assertEqual(_ws_close_code(f), 4404)
+        finally:
+            s.close()
+        s, f, _head = _ws_connect(self.p["video"], "/cam")
+        try:
+            self.assertEqual(_ws_close_code(f), 4404)  # no loopback device
+        finally:
+            s.close()
+        # A plain GET explains itself (the web client's diagnostic probe).
+        status, body = _req(self.p["audio"], "GET", "/out")
+        self.assertTrue(400 <= status < 500 and body, (status, body))
+
+    @unittest.skipIf(os.geteuid() == 0, "root can write anything")
+    def test_unwritable_camera_closes_4403(self):
+        device = os.path.join(self.root, "ro-video0")
+        with open(device, "w"):
+            pass
+        os.chmod(device, 0o444)
+        agent = Agent(YD_VIDEO_DEVICE=device)
+        try:
+            s, f, _head = _ws_connect(agent.ports["video"], "/cam")
+            try:
+                self.assertEqual(_ws_close_code(f), 4403)
+            finally:
+                s.close()
+        finally:
+            agent.stop()
 
 
 # ---------- control: snapshots, metering, rate-limit housekeeping ----------

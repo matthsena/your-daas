@@ -58,12 +58,12 @@
   hibernation. Snapshots are tarballs, openssl-encrypted when
   `BACKUP_PASSPHRASE` is set (keep that passphrase: restores need it).
   Restore verifies (and decrypts) the archive before wiping the volume.
-- **The computer's own services (file-api, audio-ws, video-ws) have no
-  auth**; they rely on network isolation plus a Host/Origin guard
-  (`computer/yd_guard.py`): no wildcard CORS, foreign origins and
-  rebound hostnames get 403. websockify (6080) has no such guard: in the
-  local legacy stack any page in the user's browser can open the VNC
-  socket on loopback. Production disables the legacy desktop entirely
+- **The computer's own services (yourdaas-agent: noVNC relay, file API,
+  audio and webcam bridges) have no auth**; they rely on network isolation
+  plus a Host/Origin guard on every port (`computer/agent/src/guard.rs`):
+  no wildcard CORS, foreign origins and rebound hostnames get 403 — the
+  VNC socket included, which websockify used to leave open to any page in
+  the user's browser. Production disables the legacy desktop entirely
   (prod overlay); per-user desktops publish no ports.
 
 ## Reporting a vulnerability

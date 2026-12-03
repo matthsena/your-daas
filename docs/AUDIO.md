@@ -1,8 +1,8 @@
 # Audio design (duplex, voice-grade)
 
 VNC carries no audio, so sound travels on a parallel channel that mirrors
-the noVNC pattern: browser ↔ nginx (`/audio/`) ↔ `audio-ws` (`:7072`) ↔
-headless PulseAudio.
+the noVNC pattern: browser ↔ nginx (`/audio/`) ↔ the agent's audio bridge
+(`:7072`, `computer/agent/src/media.rs`) ↔ headless PulseAudio.
 
 ## Signal path
 
@@ -25,7 +25,7 @@ exposed to apps as the default source `yd_mic_in` (`module-remap-source`).
   (`XDG_RUNTIME_DIR`) — there is no `/run/user/<uid>` and no system bus.
   Anything via `docker exec` must export the same `XDG_RUNTIME_DIR` or
   `pactl`/`parec` will report "connection refused" while the daemon is fine.
-- `audio-ws` binds `0.0.0.0` inside the container netns because Docker
+- The agent binds `0.0.0.0` inside the container netns because Docker
   forwards from the host loopback via eth0; external reachability is still
   decided by `ports:` (`127.0.0.1` only), same posture as the file API.
 - One ffmpeg per `/out` connection; it is killed on disconnect.

@@ -681,7 +681,7 @@ def proxy_target(sub):
     head = parts[0]
     rest = parts[1] if len(parts) > 1 else ""
     if head == "novnc":
-        # websockify serves the noVNC files at its root: strip the prefix
+        # The computer's agent serves the noVNC files at its root: strip the prefix
         # (same as the legacy nginx location).
         return UPSTREAM["novnc"], f"/{rest}" if rest else "/"
     if head == "websockify":

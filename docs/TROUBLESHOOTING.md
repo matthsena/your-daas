@@ -67,7 +67,7 @@ on the other.
   click itself (user gesture). Toggling programmatically never produces audio.
 - **"Sound unavailable":** the `/audio/` proxy reaches `computer:7072`
   (fixed inside the container; only the host side is configurable via
-  `AUDIO_PORT`). Check `audio-ws` is listening (`/tmp/yourdaas/audio-ws.log`)
+  `AUDIO_PORT`). Check the agent is up (`/tmp/yourdaas/agent.log`)
   and the container was recreated after compose changes.
 - **`pactl` says "connection refused" but audio works:** export
   `XDG_RUNTIME_DIR=/tmp/yourdaas/run` in your `docker exec` shell first.
@@ -107,4 +107,5 @@ on the other.
 ## Logs
 
 Inside the container, `/tmp/yourdaas/` holds `xvfb.log`, `xfce.log`,
-`plank.log`, `x11vnc.log`, `novnc.log`, `file-api.log`.
+`plank.log`, `x11vnc.log`, `agent.log` (noVNC relay, file API, audio and
+webcam bridges).

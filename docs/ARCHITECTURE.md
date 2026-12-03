@@ -30,9 +30,10 @@ Inside `computer` (`computer/start.sh` is PID 1's script):
 Xvfb :1 (1280x800) ──► xfce4-session (wm + panel + desktop, 1 workspace)
                     ──► plank dock (3 pins: Brave, Thunar, terminal)
                     ──► x11vnc :5900 (bound to 127.0.0.1 inside netns; published on loopback)
-                    ──► websockify :6080 (VNC→WebSocket, serves /usr/share/novnc)
-                    ──► file-api :7071 (Python stdlib only, jailed to $HOME)
-                    ──► audio-ws :7072, video-ws :7073 (WebSocket bridges)
+                    ──► yourdaas-agent (one Rust process, Host/Origin guard on every port):
+                          :6080 noVNC files + VNC→WebSocket relay
+                          :7071 file API (jailed to $HOME), clipboard, audio devices
+                          :7072 audio bridge, :7073 webcam bridge
                     ──► cupsd (unprivileged, localhost:631) → printer "PDF" → ~/PDF
 autocutsel ×2 bridges X CLIPBOARD ↔ CUTBUFFER ↔ PRIMARY
 ```
@@ -44,10 +45,11 @@ autocutsel ×2 bridges X CLIPBOARD ↔ CUTBUFFER ↔ PRIMARY
 | `computer/Dockerfile` | Debian + XFCE + Brave + VNC stack (1.35GB image), `user` (uid 1000), canonical `.desktop` launchers |
 | `computer/start.sh` | boot order, plank pins via dconf, Brave Singleton lock cleanup |
 | `computer/viewer.html` | chromeless noVNC page (`yourdaas.html` in the image): keyboard focus, right-click passthrough, clipboard bridge |
-| `computer/file-api.py` | `GET /api/health, /api/files, /api/file, /api/download, /api/manifest`, `POST /api/mkdir`, `POST /api/upload?path=` (raw bytes, atomic, jailed, 1GB cap), audio + clipboard bridges; path-jailed, no auth (Host/Origin guard) |
-| `computer/audio-ws.py` | duplex audio: `/out` Opus/WebM speaker stream, `/mic` PCM16 mic injection; no auth (Host/Origin guard) |
-| `computer/video-ws.py` | webcam: `/cam` WebM from the browser → ffmpeg → v4l2loopback (docs/WEBCAM.md) |
-| `computer/yd_guard.py` | Host/Origin check shared by the three services above (anti DNS-rebinding / cross-site) |
+| `computer/agent/` | `yourdaas-agent`, the computer's services in one binary (~2MB, built in the image's first stage) |
+| `computer/agent/src/vnc.rs` | `:6080` noVNC static files + WebSocket ↔ VNC TCP relay (replaces websockify) |
+| `computer/agent/src/files.rs` | `:7071` `GET /api/health, /api/files, /api/file, /api/download, /api/manifest`, `POST /api/mkdir`, `POST /api/upload?path=` (raw bytes, atomic, jailed, 1GB cap), audio-device + clipboard bridges |
+| `computer/agent/src/media.rs` | `:7072` duplex audio (`/out` Opus/WebM speaker stream, `/mic` PCM16 mic injection), `:7073` webcam (`/cam` → ffmpeg → v4l2loopback, docs/WEBCAM.md) |
+| `computer/agent/src/guard.rs` | Host/Origin check in front of every port (no auth in the agent: anti DNS-rebinding / cross-site) |
 | `computer/cups/` | `yourdaas-pdf` CUPS backend + PPD for the rootless PDF printer |
 | `computer/desktop-files/` | canonical launchers with `StartupWMClass` (grouping depends on these) |
 | `computer/xfce/` | panel / wm / icon-theme defaults (first boot seeds; later the home volume wins) |

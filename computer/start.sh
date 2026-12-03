@@ -154,15 +154,17 @@ x11vnc -display :1 -forever -shared -nopw -listen 127.0.0.1 -rfbport 5900 -xkb -
   -deferupdate 5 -wait 5 -threads \
   >/tmp/yourdaas/x11vnc.log 2>&1 &
 
-NOVNC_ROOT=/usr/share/novnc
-websockify --heartbeat=30 --web="$NOVNC_ROOT" 0.0.0.0:6080 127.0.0.1:5900 \
-  >/tmp/yourdaas/novnc.log 2>&1 &
-
-python3 /usr/local/bin/yourdaas-file-api >/tmp/yourdaas/file-api.log 2>&1 &
-
-python3 /usr/local/bin/yourdaas-audio-ws >/tmp/yourdaas/audio-ws.log 2>&1 &
-
-python3 /usr/local/bin/yourdaas-video-ws >/tmp/yourdaas/video-ws.log 2>&1 &
+# noVNC + VNC relay (6080), file API (7071), audio (7072) and webcam (7073)
+# bridges: one process (computer/agent), every port behind the Host/Origin
+# guard. Restarted if it ever dies, so one crash cannot leave the desktop
+# without its viewer for good.
+(
+  while true; do
+    YD_NOVNC_ROOT=/usr/share/novnc yourdaas-agent
+    echo "yourdaas-agent exited ($?), restarting" >&2
+    sleep 1
+  done
+) >/tmp/yourdaas/agent.log 2>&1 &
 
 while kill -0 "$XVFB_PID" 2>/dev/null; do
   sleep 2

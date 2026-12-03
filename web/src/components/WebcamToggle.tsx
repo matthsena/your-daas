@@ -9,7 +9,7 @@ interface Live {
 
 const IDLE_NOTE = "Send this PC's camera to the Linux desktop";
 
-// Close codes sent by the bridge (computer/video-ws.py).
+// Close codes sent by the bridge (computer/agent/src/media.rs).
 const CLOSE_NOTES: Record<number, string> = {
   4404: "No virtual camera on the desktop (host setup needed)",
   4403: "Virtual camera not accessible on the desktop (host setup needed)",

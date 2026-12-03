@@ -15,7 +15,7 @@ services:
       # Force another timezone without touching the host, e.g. TZ=America/Sao_Paulo
       - TZ=${TZ:-}
       # The computer's own APIs only answer loopback pages (see
-      # computer/yd_guard.py). Reaching the legacy stack from another host
+      # computer/agent/src/guard.rs). Reaching the legacy stack from another host
       # (LAN IP, custom domain) needs that name listed here.
       - YD_ALLOWED_ORIGINS=${YD_ALLOWED_ORIGINS:-}
       - YD_ALLOWED_HOSTS=${YD_ALLOWED_HOSTS:-}

@@ -21,8 +21,17 @@ jobs:
           bash -n computer/start.sh
           bash -n deploy/r2-backup.sh
           sh -n computer/cups/yourdaas-pdf
-          python3 -m py_compile computer/file-api.py computer/audio-ws.py computer/video-ws.py computer/yd_guard.py
           python3 -m py_compile control/server.py control/db.py control/totp.py control/docker.py
+
+      - name: Computer agent (Rust)
+        working-directory: computer/agent
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo build --locked --release
 
       - name: Control-plane unit tests (VNC view filter)
         run: |
@@ -41,7 +50,9 @@ jobs:
           print("vnc filter: all pass")
           EOF
 
-      - name: Regression tests (proxy, view-only RFB filter, file API guard, snapshots)
+      - name: Regression tests (proxy, view-only RFB filter, agent services, snapshots)
+        env:
+          YD_REQUIRE_AGENT: "1" # agent tests must run, never skip
         run: python3 -m unittest discover -s tests -v
 
       - name: Build computer image

@@ -4,7 +4,7 @@ The browser camera reaches Linux apps as a normal V4L2 webcam:
 
 ```text
 browser getUserMedia -> MediaRecorder (WebM) -> WS /video/cam (or /u/<user>/video/cam)
-  -> video-ws (computer :7073) -> ffmpeg -> /dev/video0 (v4l2loopback)
+  -> yourdaas-agent (computer :7073) -> ffmpeg -> /dev/video0 (v4l2loopback)
 ```
 
 The container cannot create the virtual camera by itself: the host must
