@@ -829,6 +829,7 @@ class _FakeVnc:
     """Stands in for x11vnc: greets, then echoes every chunk reversed."""
 
     def __init__(self):
+        self.received = b""
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(8)
@@ -850,6 +851,7 @@ class _FakeVnc:
                 data = conn.recv(65536)
                 if not data:
                     break
+                self.received += data
                 conn.sendall(data[::-1])
         except OSError:
             pass
@@ -962,6 +964,83 @@ class AgentServiceTests(unittest.TestCase):
                 s.close()
         finally:
             agent.stop()
+
+
+class ControlToAgentTests(unittest.TestCase):
+    """The real control proxy in front of the real agent."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.vnc = _FakeVnc()
+        cls.root = tempfile.mkdtemp(prefix="yd-novnc-")
+        with open(os.path.join(cls.root, "yourdaas.html"), "w") as fh:
+            fh.write("<!doctype html>\n")
+        cls.agent = Agent(YD_VNC_TARGET=f"127.0.0.1:{cls.vnc.port}", YD_NOVNC_ROOT=cls.root,
+                          YD_VIDEO_DEVICE=os.path.join(cls.root, "no-video0"))
+        db = _ctl_db()
+        fd, cls.db_path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        db.init(cls.db_path)
+        uid = db.run("INSERT INTO users(username,pass_hash,pass_salt,totp_secret,created_at,last_beat)"
+                     " VALUES ('bob','x','00','A',0,0)")
+        for token, mode in (("yds_bobview01", "view"), ("yds_bobctrl01", "control")):
+            db.run("INSERT INTO shares(token,owner_id,mode,created_at,expires_at) VALUES (?,?,?,?,?)",
+                   (token, uid, mode, 0, db.now() + 3600))
+        cls._saved = (control.container_name, dict(control.UPSTREAM))
+        control.container_name = lambda username: "127.0.0.1"  # loopback passes the agent's guard
+        ports = cls.agent.ports
+        control.UPSTREAM.update(novnc=ports["vnc"], websockify=ports["vnc"], api=ports["file-api"],
+                                audio=ports["audio"], video=ports["video"])
+        cls.srv, cls.port = _serve(control.Handler)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.agent.stop()
+        cls.vnc.sock.close()
+        control.container_name = cls._saved[0]
+        control.UPSTREAM.clear()
+        control.UPSTREAM.update(cls._saved[1])
+        os.unlink(cls.db_path)
+
+    def test_upload_and_chunked_folder_download_through_control(self):
+        import io, tarfile as tf_mod
+        st, out = _req(self.port, "POST", "/u/bob/api/upload?path=Desktop/via-ctl/a.txt&token=yds_bobctrl01",
+                       body=b"hello")
+        self.assertEqual(st, 200, out)
+        st, body = _req(self.port, "GET", "/u/bob/api/download?path=Desktop/via-ctl&token=yds_bobctrl01")
+        self.assertEqual(st, 200)
+        names = tf_mod.open(fileobj=io.BytesIO(body), mode="r:gz").getnames()
+        self.assertIn("via-ctl/a.txt", names)
+        st, body = _req(self.port, "GET", "/u/bob/novnc/yourdaas.html?token=yds_bobview01")
+        self.assertEqual((st, body), (200, b"<!doctype html>\n"))
+
+    def test_view_share_relay_to_real_agent_filters_input(self):
+        self.vnc.received = b""
+        s, f, head = _ws_connect(self.port, "/u/bob/websockify?token=yds_bobview01")
+        try:
+            self.assertIn(" 101 ", head.split("\r\n", 1)[0])
+            self.assertEqual(_ws_frame(f), (0x2, b"RFB 003.008\n"))
+            # Input hidden after a display request, then input on its own
+            # (a frame that starts with input is dropped whole by design).
+            for frame in (RFB_HELLO, FBU[:4], FBU[4:] + KEY, PTR, FBU):
+                s.sendall(control.encode_ws_frame(0x2, frame, masked=True))
+            deadline = threading.Event()
+            for _ in range(50):
+                if len(self.vnc.received) >= len(RFB_HELLO + FBU + FBU):
+                    break
+                deadline.wait(0.05)
+        finally:
+            s.close()
+        self.assertEqual(self.vnc.received, RFB_HELLO + FBU + FBU)
+
+    def test_agent_close_code_reaches_browser(self):
+        s, f, head = _ws_connect(self.port, "/u/bob/video/cam?token=yds_bobctrl01")
+        try:
+            self.assertIn(" 101 ", head.split("\r\n", 1)[0])
+            self.assertEqual(_ws_close_code(f), 4404)  # no camera device
+        finally:
+            s.close()
 
 
 # ---------- control: snapshots, metering, rate-limit housekeeping ----------
