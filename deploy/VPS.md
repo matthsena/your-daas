@@ -23,10 +23,13 @@ the host before adding orchestration.
   `.env` with `chmod 600`.
 - Drop the cloud metadata endpoint for desktops (see SECURITY.md) and bind
   host services to 127.0.0.1.
-- Backups: set `R2_*`, `BACKUP_PASSPHRASE` and `AUTO_SNAPSHOT_HOURS` in
-  `.env`: snapshots and the control database then live in R2 too. Keep the
-  passphrase outside the host (a password manager): nothing restores
-  without it. Rehearse the recovery below once before you need it.
+- Backups: set R2, the backup passphrase and automatic snapshots (admin
+  Settings screen, or `R2_*`, `BACKUP_PASSPHRASE` and `AUTO_SNAPSHOT_HOURS`
+  in `.env`): snapshots and the control database then live in R2 too.
+  *Test R2* and *Back up now* on the Settings screen check the whole path.
+  Keep the passphrase and the R2 keys outside the host (a password
+  manager): recovering on a new host needs them. Rehearse the recovery
+  below once before you need it.
   (`deploy/r2-backup.sh` is for the legacy single-user volume.)
 
 ## Disk quotas (XFS project quotas)
@@ -57,7 +60,10 @@ snapshot, factory-reset and restore one to move it under the quota.
 
 ## Losing the host (recovery from R2)
 
-On the new host, with the same `.env` (R2 and `BACKUP_PASSPHRASE`):
+On the new host, with the same `.env`. Put `R2_*` and `BACKUP_PASSPHRASE`
+in it even if they were set on the Settings screen: the database holding
+them is what is being recovered. Use the current passphrase (the one the
+Settings screen last saved):
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.prod.yml build
@@ -67,7 +73,7 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 ```
 
 `recover-db` downloads `control/control.db.enc` (accounts, 2FA secrets,
-snapshot index), checks it and installs it; it refuses to overwrite a
+settings, snapshot index), checks it and installs it; it refuses to overwrite a
 database that already has accounts (`--force`). Each user's home then
 comes back from their newest snapshot in R2 on their first visit (a few
 seconds per GB). Anything written after that snapshot is lost: pick

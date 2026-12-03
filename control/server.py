@@ -9,6 +9,7 @@ Routes:
   /c/api/me, /c/api/heartbeat, /c/api/me/password, /c/api/me/delete
   /c/api/session/suspend, /c/api/session/resume, /c/api/session/ensure
   /c/api/snapshots...  /c/api/reset
+  /c/api/settings, /c/api/settings/r2-test, /c/api/settings/backup-now  (admin)
   /c/api/shares...     /c/api/audit
   /u/<slug>/*  proxied to that user's computer (session owner/admin, or
                ?token= share token; view shares are protocol-enforced)
@@ -21,6 +22,7 @@ import hmac
 import ipaddress
 import json
 import http.client
+import math
 import os
 import re
 import secrets
@@ -38,6 +40,15 @@ import db
 import totp
 from docker import Docker
 
+def _env_cpus() -> float:
+    try:
+        return round(int(os.environ.get("USER_NANO_CPUS") or 0) / 1e9, 3)
+    except ValueError:
+        return 0.0
+
+
+# Startup values from the environment. The ones in SETTINGS (below) are
+# only defaults: the admin Settings screen can override them at runtime.
 CFG = {
     "db": os.environ.get("CONTROL_DB", "/data/control.db"),
     "snap_dir": os.environ.get("SNAP_DIR", "/snapshots"),
@@ -88,6 +99,9 @@ CFG = {
     # on uploads and snapshots only. 0 = off.
     "disk_quota_mb": int(os.environ.get("USER_DISK_QUOTA_MB") or 0),
     "disk_sweep_minutes": int(os.environ.get("DISK_SWEEP_MINUTES", "10")),
+    # Per-desktop memory (e.g. 4g) and CPU caps; empty/0 = uncapped.
+    "mem_limit": os.environ.get("USER_MEM_LIMIT", "").strip(),
+    "cpus": _env_cpus(),
 }
 
 USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,31}$")
@@ -509,18 +523,15 @@ def _container_spec(user, vname):
     }
     if CFG["pids_limit"] > 0:
         host["PidsLimit"] = CFG["pids_limit"]
-    # Optional per-user caps: e.g. USER_MEM_LIMIT=4g,
-    # USER_NANO_CPUS=2000000000 (=2 CPUs). Unset = host default (uncapped).
-    if os.environ.get("USER_MEM_LIMIT"):
+    # Optional per-user caps (Settings, or USER_MEM_LIMIT=4g and
+    # USER_NANO_CPUS=2000000000 for 2 CPUs). Unset = host default.
+    if CFG["mem_limit"]:
         try:
-            host["Memory"] = _parse_bytes(os.environ["USER_MEM_LIMIT"])
-        except ValueError:
+            host["Memory"] = _parse_bytes(CFG["mem_limit"])
+        except (ValueError, OverflowError):
             pass
-    if os.environ.get("USER_NANO_CPUS"):
-        try:
-            host["NanoCpus"] = int(os.environ["USER_NANO_CPUS"])
-        except ValueError:
-            pass
+    if CFG["cpus"] > 0:
+        host["NanoCpus"] = int(round(CFG["cpus"] * 1e9))
     if devices:
         # The passed-through node keeps the host's root:video 0660 mode;
         # the desktop runs as uid 1000, so it needs the video group to open it.
@@ -1645,11 +1656,22 @@ def restore_command(uid, name) -> str:
     if not SNAP_NAME_RE.match(name or ""):
         raise ValueError("invalid snapshot name")
     src = f"/backup/{int(uid)}/{name}"
+    # The current passphrase first, then earlier ones (SNAP_PASS_1..): a
+    # snapshot keeps the passphrase it was taken with. A wrong passphrase
+    # can decrypt to garbage, so a candidate counts only if tar reads it.
+    candidates = " ".join(['"${SNAP_PASS:-}"']
+                          + [f'"${{SNAP_PASS_{i}:-}}"' for i in range(1, MAX_OLD_PASSPHRASES + 1)])
     return (
         "set -e; "
         f"if [ -f {src}.tgz.enc ]; then "
-        '[ -n "${SNAP_PASS:-}" ] || { echo "snapshot is encrypted: set BACKUP_PASSPHRASE" >&2; exit 1; }; '
-        f"openssl enc -d -aes-256-cbc -salt -pbkdf2 -pass env:SNAP_PASS -in {src}.tgz.enc -out /tmp/snap.tgz; "
+        "ok=; "
+        f"for p in {candidates}; do "
+        '[ -n "$p" ] || continue; '
+        f'if P="$p" openssl enc -d -aes-256-cbc -salt -pbkdf2 -pass env:P -in {src}.tgz.enc '
+        "-out /tmp/snap.tgz 2>/dev/null && tar tzf /tmp/snap.tgz >/dev/null 2>&1; "
+        "then ok=1; break; fi; "
+        "done; "
+        '[ -n "$ok" ] || { echo "snapshot is encrypted: set the backup passphrase it was taken with" >&2; exit 1; }; '
         "arch=/tmp/snap.tgz; "
         f"elif [ -f {src}.tgz ]; then arch={src}.tgz; "
         'else echo "snapshot file missing" >&2; exit 1; fi; '
@@ -1667,6 +1689,8 @@ def restore_env():
     env = []
     if CFG["backup_passphrase"]:
         env.append(f"SNAP_PASS={CFG['backup_passphrase']}")
+    for i, old in enumerate(old_passphrases()[:MAX_OLD_PASSPHRASES], 1):
+        env.append(f"SNAP_PASS_{i}={old}")
     # Only a size-limited volume can run out of room halfway through the
     # extraction (after the wipe). Without volume quotas a home may already
     # be over the cap, and refusing its own snapshot would strand the user.
@@ -1993,6 +2017,359 @@ def api_audit(handler):
     return send_json(handler, {"audit": rows})
 
 
+# ---------- settings (admin screen) ----------
+# What an operator tunes at runtime. The environment (.env and the compose
+# files) gives each one's default; a value saved on the admin Settings
+# screen is kept in the control database, wins over the environment and
+# applies without a restart. Infrastructure that cannot change under
+# running desktops (images, network pool, cookie flags) stays env-only.
+
+SETTING_GROUPS = (
+    ("access", "Access"),
+    ("idle", "Idle desktops"),
+    ("limits", "Desktop limits"),
+    ("backups", "Backups and R2"),
+    ("advanced", "Advanced"),
+)
+
+
+def _setting(group, env, kind, label, help_="", applies="now", lo=None, hi=None,
+             pattern=None, unit="", min_on=None):
+    """kind: bool | int | float | str | size | secret. applies: now |
+    next_start (each desktop's next start) | new_sessions. min_on: smallest
+    value other than 0 (0 = off)."""
+    return {"group": group, "env": env, "type": kind, "label": label, "help": help_,
+            "applies": applies, "min": lo, "max": hi, "pattern": pattern, "unit": unit,
+            "min_on": min_on}
+
+
+_PRINTABLE = r"^[!-~]{0,256}$"
+
+SETTINGS = {
+    "require_invite": _setting(
+        "access", "REQUIRE_INVITE", "bool", "Require an invite to register",
+        "New accounts need a single-use code (Session panel, Invites). The first account never does."),
+    "session_hours": _setting(
+        "access", "SESSION_HOURS", "int", "Sign-in lasts", applies="new_sessions",
+        lo=1, hi=720, unit="hours"),
+    "rate_attempts": _setting(
+        "access", "RATE_LIMIT_ATTEMPTS", "int", "Attempts allowed per window",
+        "Per client IP, for sign-in, registration, 2FA and account changes.", lo=3, hi=10000),
+    "rate_window_sec": _setting(
+        "access", "RATE_LIMIT_WINDOW_SEC", "int", "Attempt window", lo=10, hi=86400, unit="seconds"),
+    "idle_minutes": _setting(
+        "idle", "IDLE_MINUTES", "int", "Suspend after",
+        "Without input. A suspended desktop uses no CPU and keeps its RAM; it resumes instantly. "
+        "0 = never.", lo=0, hi=10080, unit="minutes"),
+    "stop_idle_minutes": _setting(
+        "idle", "STOP_IDLE_MINUTES", "int", "Turn off after",
+        "Without input. Frees the RAM; the next visit starts it again in a few seconds, with files "
+        "kept and open apps closed. 0 = never.", lo=0, hi=43200, unit="minutes"),
+    "boot_timeout_sec": _setting(
+        "idle", "BOOT_TIMEOUT_SEC", "int", "Wait for a starting desktop", lo=5, hi=600,
+        unit="seconds"),
+    "mem_limit": _setting(
+        "limits", "USER_MEM_LIMIT", "size", "Memory per desktop",
+        "Like 4g or 1536m. Empty = no cap.", applies="next_start"),
+    "cpus": _setting(
+        "limits", "USER_NANO_CPUS", "float", "CPUs per desktop", "0 = no cap.",
+        applies="next_start", lo=0, hi=512, unit="CPUs"),
+    "pids_limit": _setting(
+        "limits", "USER_PIDS_LIMIT", "int", "Processes per desktop",
+        "Stops fork bombs; a desktop with a browser open uses a few hundred. 0 = Docker's default.",
+        applies="next_start", lo=0, hi=1_000_000, min_on=256),
+    "disk_quota_mb": _setting(
+        "limits", "USER_DISK_QUOTA_MB", "int", "Disk per user",
+        "A hard limit only on XFS with project quotas, and only for homes created after it is set. "
+        "Elsewhere a home past it cannot upload or take snapshots. 0 = no quota.",
+        lo=0, hi=100_000_000, unit="MB", min_on=512),
+    "net_quota_mb": _setting(
+        "limits", "USER_NET_MB", "int", "Bandwidth per user",
+        "Traffic in and out. The desktop pauses at the cap; resuming starts a new cycle. 0 = no cap.",
+        lo=0, hi=100_000_000, unit="MB"),
+    "webcam_device": _setting(
+        "limits", "WEBCAM_DEVICE", "str", "Webcam device",
+        "A v4l2loopback device on the host, like /dev/video10 (docs/WEBCAM.md). Desktops fail to "
+        "start if it does not exist. Empty = no webcam.",
+        applies="next_start", pattern=r"^(/dev/video[0-9]{1,3})?$"),
+    "auto_snapshot_hours": _setting(
+        "backups", "AUTO_SNAPSHOT_HOURS", "float", "Automatic snapshot every",
+        "Per user, skipped when nothing changed; the last 7 are kept. 0 = off.",
+        lo=0, hi=8760, unit="hours"),
+    "backup_passphrase": _setting(
+        "backups", "BACKUP_PASSPHRASE", "secret", "Backup passphrase",
+        "Encrypts snapshots and the database copy. Keep it outside this server too: recovering "
+        "on a new host needs it. Snapshots taken with an earlier passphrase still restore."),
+    "r2_endpoint": _setting(
+        "backups", "R2_ENDPOINT", "str", "R2 endpoint",
+        "https://<account id>.r2.cloudflarestorage.com (any S3-compatible endpoint works).",
+        pattern=r"^(https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?)?$"),
+    "r2_bucket": _setting(
+        "backups", "R2_BUCKET", "str", "Bucket", pattern=r"^([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])?$"),
+    "r2_access_key": _setting(
+        "backups", "R2_ACCESS_KEY_ID", "str", "Access key ID", pattern=_PRINTABLE),
+    "r2_secret_key": _setting(
+        "backups", "R2_SECRET_ACCESS_KEY", "secret", "Secret access key",
+        "Recovering on a new host needs it too: keep a copy outside this server."),
+    "r2_region": _setting(
+        "backups", "R2_REGION", "str", "Region", "auto for R2.", pattern=r"^[a-z0-9-]{1,32}$"),
+    "db_backup_hours": _setting(
+        "backups", "DB_BACKUP_HOURS", "float", "Database copy every",
+        "Encrypted copy of accounts, settings and the snapshot index in R2, also made right after "
+        "each snapshot. Needs R2 and the passphrase. 0 = off.", lo=0, hi=8760, unit="hours"),
+    "disk_sweep_minutes": _setting(
+        "advanced", "DISK_SWEEP_MINUTES", "int", "Measure disk use every",
+        "0 = never (disk quotas are then not enforced outside XFS).", lo=0, hi=1440, unit="minutes"),
+}
+
+# What the environment gave, before any saved value: "Use default" goes
+# back to it.
+ENV_DEFAULTS = {k: CFG[k] for k in SETTINGS}
+
+# Earlier backup passphrases, newest first: restores try them in turn.
+PASSPHRASE_HISTORY_KEY = "_backup_passphrase_history"
+MAX_OLD_PASSPHRASES = 10
+
+_settings_lock = threading.Lock()
+
+
+def parse_setting(key, raw):
+    """The validated value for key, from JSON input. Raises ValueError with
+    a message meant for the person typing it."""
+    spec = SETTINGS[key]
+    kind = spec["type"]
+    if kind == "bool":
+        if not isinstance(raw, bool):
+            raise ValueError("must be on or off")
+        return raw
+    if kind in ("int", "float"):
+        if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+            raise ValueError("must be a number")
+        try:
+            val = float(str(raw).strip()) if kind == "float" else int(str(raw).strip())
+        except ValueError:
+            raise ValueError("must be a whole number" if kind == "int" else "must be a number") from None
+        if not math.isfinite(val):
+            raise ValueError("must be a number")
+        if spec["min"] is not None and val < spec["min"]:
+            raise ValueError(f"must be at least {spec['min']}")
+        if spec["max"] is not None and val > spec["max"]:
+            raise ValueError(f"must be at most {spec['max']}")
+        if spec["min_on"] and 0 < val < spec["min_on"]:
+            raise ValueError(f"must be 0 (off) or at least {spec['min_on']}")
+        return val
+    if not isinstance(raw, str):
+        raise ValueError("must be text")
+    if kind == "secret":
+        if len(raw) > 1024 or any(ord(c) < 32 or ord(c) == 127 for c in raw):
+            raise ValueError("must be at most 1024 characters, without line breaks")
+        if key == "backup_passphrase" and raw and len(raw) < 12:
+            raise ValueError("must be at least 12 characters")
+        return raw
+    val = raw.strip()
+    if kind == "size":
+        if not val:
+            return ""
+        try:
+            size = _parse_bytes(val)
+        except (ValueError, OverflowError):
+            raise ValueError("use a size like 4g or 1536m") from None
+        if size < 256 * 1024 * 1024:
+            raise ValueError("must be at least 256m: a desktop does not boot with less")
+        return val.lower()
+    if key == "r2_endpoint":
+        val = val.rstrip("/")
+    if spec["pattern"] and not re.match(spec["pattern"], val):
+        raise ValueError("has an invalid format")
+    return val
+
+
+def load_settings():
+    """Apply the values saved on the Settings screen over the environment's."""
+    for row in db.q("SELECT key, value FROM settings"):
+        if row["key"] not in SETTINGS:
+            continue
+        try:
+            CFG[row["key"]] = parse_setting(row["key"], json.loads(row["value"]))
+        except (ValueError, TypeError) as e:
+            log(f"settings: ignoring the saved {row['key']}: {e}")
+
+
+def old_passphrases() -> list:
+    row = db.q("SELECT value FROM settings WHERE key=?", (PASSPHRASE_HISTORY_KEY,), one=True)
+    if not row:
+        return []
+    try:
+        return [p for p in json.loads(row["value"]) if isinstance(p, str) and p]
+    except (ValueError, TypeError):
+        return []
+
+
+def settings_payload():
+    saved = {r["key"]: r for r in db.q("SELECT key, updated_at, updated_by FROM settings")}
+    fields = []
+    for key, spec in SETTINGS.items():
+        field = {"key": key, **{k: v for k, v in spec.items() if k != "pattern"},
+                 "saved": key in saved,
+                 "updated_at": saved[key]["updated_at"] if key in saved else None,
+                 "updated_by": saved[key]["updated_by"] if key in saved else None}
+        if spec["type"] == "secret":
+            # Secrets never leave the server: only whether one is set.
+            field.update(value=None, is_set=bool(CFG[key]), default=None,
+                         default_set=bool(ENV_DEFAULTS[key]))
+        else:
+            field.update(value=CFG[key], default=ENV_DEFAULTS[key])
+        fields.append(field)
+    try:
+        quota_mode = disk_quota_mode()
+    except Exception:
+        quota_mode = "unknown"
+    server = [
+        ("Desktop image", "COMPUTER_IMAGE", CFG["computer_image"]),
+        ("Helper image", "HELPER_IMAGE", CFG["helper_image"]),
+        ("Desktop network pool", "USER_NET_POOL", CFG["user_net_pool"]),
+        ("Secure cookies (HTTPS only)", "COOKIE_SECURE", "on" if CFG["cookie_secure"] else "off"),
+        ("Snapshot volume", "SNAP_VOLUME", CFG["snap_volume"]),
+        ("Sweeper interval", "SWEEP_SEC", f"{CFG['sweep_sec']} s"),
+    ]
+    return {
+        "groups": [{"key": k, "label": label} for k, label in SETTING_GROUPS],
+        "fields": fields,
+        "server": [{"label": label, "env": env, "value": str(v)} for label, env, v in server],
+        "status": {
+            "r2_configured": _r2_configured(),
+            "db_backup_enabled": _db_backup_enabled(),
+            "disk_quota_mode": quota_mode,
+            "last_db_backup": dict(_last_db_backup),
+            "old_passphrases": len(old_passphrases()),
+        },
+    }
+
+
+def _require_admin(handler):
+    user = require_user(handler)
+    if not user:
+        return None
+    if not user["is_admin"]:
+        send_json(handler, {"error": "admin only"}, 403)
+        return None
+    return user
+
+
+def api_settings_get(handler):
+    if not _require_admin(handler):
+        return None
+    return send_json(handler, settings_payload())
+
+
+def api_settings_save(handler):
+    """{"password", "changes": {key: value}, "reset": [key]}. Always asks for
+    the admin's password: these settings decide where every backup goes and
+    with which key, so a stolen session alone must not change them."""
+    user = _require_admin(handler)
+    if not user:
+        return None
+    if rate_limited(handler, "account"):
+        return send_json(handler, {"error": "too many attempts, try again later"}, 429)
+    body = read_json(handler)
+    changes = body.get("changes") or {}
+    reset = body.get("reset") or []
+    if not isinstance(changes, dict) or not isinstance(reset, list):
+        return send_json(handler, {"error": "bad request"}, 400)
+    for key in list(changes) + reset:
+        if key not in SETTINGS:
+            return send_json(handler, {"error": f"unknown setting {str(key)[:40]}"}, 400)
+    if set(changes) & set(reset):
+        return send_json(handler, {"error": "a setting cannot be changed and reset at once"}, 400)
+    if not changes and not reset:
+        return send_json(handler, {"error": "nothing to save"}, 400)
+    if not password_ok(user, str(body.get("password") or "")):
+        audit(user["id"], user["username"], "settings.change.failed", "", handler)
+        return send_json(handler, {"error": "password is wrong"}, 401)
+    values = {}
+    for key, raw in changes.items():
+        try:
+            values[key] = parse_setting(key, raw)
+        except ValueError as e:
+            return send_json(handler, {"error": f"{SETTINGS[key]['label']}: {e}", "field": key}, 400)
+    for key in reset:
+        values[key] = ENV_DEFAULTS[key]
+    upsert = ("INSERT OR REPLACE INTO settings(key,value,updated_at,updated_by)"
+              " VALUES (?,?,?,?)")
+    now = db.now()
+    with _settings_lock:
+        statements = [(upsert, (k, json.dumps(values[k]), now, user["username"])) for k in changes]
+        statements += [("DELETE FROM settings WHERE key=?", (k,)) for k in reset]
+        old = CFG["backup_passphrase"]
+        new = values.get("backup_passphrase", old)
+        if old and new != old:
+            # Snapshots keep the passphrase they were taken with.
+            history = [old] + [p for p in old_passphrases() if p not in (old, new)]
+            statements.append((upsert, (PASSPHRASE_HISTORY_KEY,
+                                        json.dumps(history[:MAX_OLD_PASSPHRASES]), now,
+                                        user["username"])))
+        db.run_all(statements)
+        CFG.update(values)
+    described = [f"{k}=(secret)" if SETTINGS[k]["type"] == "secret" else f"{k}={values[k]}"
+                 for k in changes] + [f"{k}=(default)" for k in reset]
+    audit(user["id"], user["username"], "settings.change", ", ".join(described)[:500], handler)
+    log(f"settings changed by {user['username']}: {', '.join(sorted(values))}")
+    return send_json(handler, settings_payload())
+
+
+def api_settings_test_r2(handler):
+    """Write, read back and delete a small object with the saved R2 settings."""
+    user = _require_admin(handler)
+    if not user:
+        return None
+    if rate_limited(handler, "admin-ops"):
+        return send_json(handler, {"error": "too many attempts, try again later"}, 429)
+    if not _r2_configured():
+        return send_json(handler, {"error": "R2 needs the endpoint, bucket and both keys"}, 409)
+    tag = secrets.token_hex(6)
+    key = f"control/.probe-{tag}"
+    work = os.path.join(CFG["snap_dir"], "_control")
+    os.makedirs(work, exist_ok=True)
+    src = os.path.join(work, f"probe-{tag}")
+    back = src + ".back"
+    payload = f"yourdaas r2 probe {tag}".encode()
+    started = time.monotonic()
+    try:
+        with open(src, "wb") as fh:
+            fh.write(payload)
+        _s3_put(src, key)
+        _s3_get(key, back)
+        with open(back, "rb") as fh:
+            if fh.read() != payload:
+                raise RuntimeError("the object read back differs from the one written")
+        _s3_delete(key)
+    except Exception as e:
+        audit(user["id"], user["username"], "settings.r2-test.failed", CFG["r2_bucket"], handler)
+        return send_json(handler, {"error": f"R2 test failed: {str(e)[:300]}"}, 502)
+    finally:
+        _remove_quietly(src)
+        _remove_quietly(back)
+    audit(user["id"], user["username"], "settings.r2-test", CFG["r2_bucket"], handler)
+    return send_json(handler, {"ok": True, "ms": int((time.monotonic() - started) * 1000)})
+
+
+def api_settings_backup_now(handler):
+    user = _require_admin(handler)
+    if not user:
+        return None
+    if rate_limited(handler, "admin-ops"):
+        return send_json(handler, {"error": "too many attempts, try again later"}, 429)
+    if not _db_backup_enabled():
+        return send_json(handler, {"error": "database copies need R2, the backup passphrase"
+                                            " and an interval above 0"}, 409)
+    try:
+        backup_control_db()
+    except Exception as e:
+        return send_json(handler, {"error": f"backup failed: {str(e)[:300]}"}, 502)
+    audit(user["id"], user["username"], "settings.backup-now", "control.db", handler)
+    return send_json(handler, {"ok": True, "at": _last_db_backup["at"]})
+
+
 # ---------- request dispatcher ----------
 
 class Handler(BaseHTTPRequestHandler):
@@ -2059,6 +2436,14 @@ class Handler(BaseHTTPRequestHandler):
             return api_invite_create(self)
         if path == "/c/api/audit":
             return api_audit(self)
+        if path == "/c/api/settings" and self.command == "GET":
+            return api_settings_get(self)
+        if path == "/c/api/settings" and self.command == "POST":
+            return api_settings_save(self)
+        if path == "/c/api/settings/r2-test" and self.command == "POST":
+            return api_settings_test_r2(self)
+        if path == "/c/api/settings/backup-now" and self.command == "POST":
+            return api_settings_backup_now(self)
         return send_json(self, {"error": "unknown route"}, 404)
 
     def _route_proxy(self):
@@ -2153,6 +2538,8 @@ def _system_audit(action, target):
 
 
 def sweep_idle():
+    if CFG["idle_minutes"] <= 0:
+        return
     cutoff = db.now() - CFG["idle_minutes"] * 60
     for u in db.q("SELECT * FROM users WHERE state='running' AND last_beat < ?", (cutoff,)):
         try:
@@ -2234,10 +2621,25 @@ def sweep_disk():
             log(f"sweeper: {u['username']} is over the disk quota ({used} bytes)")
 
 
+_db_backup_lock = threading.Lock()
+# Shown on the Settings screen.
+_last_db_backup = {"at": None, "ok": None, "error": ""}
+
+
 def backup_control_db():
     """Encrypted copy of the control database in R2. The homes are there
     already, but without accounts and the snapshot index a new host could
     not give them back to anyone."""
+    with _db_backup_lock:
+        try:
+            _backup_control_db()
+        except Exception as e:
+            _last_db_backup.update(at=db.now(), ok=False, error=str(e)[:300])
+            raise
+        _last_db_backup.update(at=db.now(), ok=True, error="")
+
+
+def _backup_control_db():
     work = os.path.join(CFG["snap_dir"], "_control")
     os.makedirs(work, exist_ok=True)
     plain = os.path.join(work, "control.db")
@@ -2399,6 +2801,7 @@ def main():
     os.makedirs(os.path.dirname(CFG["db"]) or ".", exist_ok=True)
     os.makedirs(CFG["snap_dir"], exist_ok=True)
     db.init(CFG["db"])
+    load_settings()
     try:
         dock._req("GET", "/version")
     except Exception as e:

@@ -85,6 +85,10 @@ autocutsel ×2 bridges X CLIPBOARD ↔ CUTBUFFER ↔ PRIMARY
   enforced on uploads and snapshots.
 - Accounts: password change (other sessions end) and self-service
   deletion (desktop, home, network and snapshots, here and in R2).
+- Settings: the environment gives defaults; the admin Settings screen
+  (`/c/api/settings`) saves overrides in the `settings` table and applies
+  them to the running control at once (limits reach each desktop at its
+  next start, through the spec hash). Secrets are write-only.
 - Shares (`#/s/<token>`, view|control, TTL): view mode is **protocol-enforced**
   — the WS relay parses the RFB stream and forwards only display requests
   (no Key/Pointer/CutText); `/mic`, `/video` and the file API are refused.

@@ -93,6 +93,15 @@
   from containers), and on a VPS drop the provider's metadata endpoint:
   `iptables -I DOCKER-USER -s 10.213.0.0/16 -d 169.254.169.254 -j DROP`
   (adjust to `USER_NET_POOL`).
+- **Settings screen** (admin only): saving always asks for the admin's
+  password, so a stolen session cannot point backups at another bucket or
+  change their passphrase. Secrets (backup passphrase, R2 secret key) are
+  write-only: the API only says whether one is set, and the audit log
+  records that they changed, never their value. Saved values live in the
+  control database (on the host, like `.env`) and in its encrypted copy in
+  R2. Earlier backup passphrases are kept there so older snapshots still
+  restore. The device path for webcams is limited to `/dev/videoN`.
+  Images, the desktop network pool and the cookie flags stay `.env`-only.
 - **Disk quota is only hard on XFS** with project quotas (see
   deploy/VPS.md). Elsewhere `USER_DISK_QUOTA_MB` is measured every
   `DISK_SWEEP_MINUTES` and blocks uploads and snapshots, but a user can

@@ -5,6 +5,7 @@ import { SoundToggle } from "./components/SoundToggle";
 import { WebcamToggle } from "./components/WebcamToggle";
 import { Login } from "./components/Login";
 import { Console } from "./components/Console";
+import { Settings } from "./components/Settings";
 import { ShareView } from "./components/ShareView";
 import { fetchMe, controlAlive, ensureDesktop, heartbeat, logout, type Me } from "./control";
 import { setCtlBase as setApiBase } from "./api";
@@ -23,6 +24,7 @@ export function App() {
   const [nonce, setNonce] = useState(0);
   const [filesOpen, setFilesOpen] = useState(false);
   const [sessionOpen, setSessionOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [booting, setBooting] = useState(false);
   const [bootError, setBootError] = useState<string | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -187,9 +189,14 @@ export function App() {
           </button>
           {mode === "console" && (
             <>
-              <button type="button" onClick={() => setSessionOpen(true)}>
+              <button type="button" onClick={() => { setSettingsOpen(false); setSessionOpen(true); }}>
                 Session
               </button>
+              {me?.user.is_admin && (
+                <button type="button" onClick={() => { setSessionOpen(false); setSettingsOpen(true); }}>
+                  Settings
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void logout().then(() => {
@@ -240,6 +247,18 @@ export function App() {
             </button>
           </div>
           <FileManager />
+        </div>
+      )}
+
+      {settingsOpen && me?.user.is_admin && (
+        <div className="drawer" role="dialog" aria-label="Settings">
+          <div className="drawer-head">
+            <strong>Settings</strong>
+            <button type="button" onClick={() => setSettingsOpen(false)} aria-label="Close settings">
+              ✕
+            </button>
+          </div>
+          <Settings onSaved={() => void refreshMe()} />
         </div>
       )}
 
