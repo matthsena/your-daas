@@ -14,6 +14,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -1433,7 +1434,9 @@ class ColdStartTests(_ControlFixture):
         self.assertEqual(json.loads(body)["action"], "start")
 
 
-class AccountTests(_ControlFixture):
+class _HttpFixture(_ControlFixture):
+    """_ControlFixture plus the real control HTTP handler on a free port."""
+
     def setUp(self):
         super().setUp()
         self.srv, self.port = _serve(control.Handler)
@@ -1473,6 +1476,8 @@ class AccountTests(_ControlFixture):
         self.assertEqual(st, 200)
         return cookie.split(";")[0]
 
+
+class AccountTests(_HttpFixture):
     def test_password_change_signs_out_other_sessions(self):
         secret = self.register("gina1", "first-pass-123")
         a = self.login("gina1", "first-pass-123", secret)
@@ -1604,6 +1609,196 @@ class DiskQuotaTests(_ControlFixture):
         self.assertEqual(self.user(u["id"])["disk_used_bytes"], 3 * 1024 * 1024)
         flags = self.db.q("SELECT * FROM audit WHERE action='quota.disk-exceeded'")
         self.assertEqual(len(flags), 1)
+
+
+class SettingsTests(_HttpFixture):
+    def setUp(self):
+        super().setUp()
+        self._all_cfg = dict(control.CFG)
+        self.register("root1", "root-pass-123")
+        secret = self.db.q("SELECT totp_secret FROM users WHERE username='root1'", one=True)
+        self.admin = self.login("root1", "root-pass-123", secret["totp_secret"])
+
+    def tearDown(self):
+        control.CFG.clear()
+        control.CFG.update(self._all_cfg)
+        super().tearDown()
+
+    def save(self, changes=None, reset=None, password="root-pass-123", cookie=None):
+        body = {"password": password, "changes": changes or {}, "reset": reset or []}
+        st, out, _ = self.call("POST", "/c/api/settings", body, cookie or self.admin)
+        return st, out
+
+    def field(self, payload, key):
+        return next(f for f in payload["fields"] if f["key"] == key)
+
+    def test_admin_only(self):
+        secret = self.register("user1", "user-pass-123")
+        user = self.login("user1", "user-pass-123", secret)
+        self.assertEqual(self.call("GET", "/c/api/settings")[0], 401)
+        self.assertEqual(self.call("GET", "/c/api/settings", cookie=user)[0], 403)
+        self.assertEqual(self.save({"idle_minutes": 5}, cookie=user)[0], 403)
+        self.assertEqual(self.call("POST", "/c/api/settings/r2-test", {}, user)[0], 403)
+        st, out, _ = self.call("GET", "/c/api/settings", cookie=self.admin)
+        self.assertEqual(st, 200)
+        self.assertEqual(self.field(out, "idle_minutes")["value"], control.CFG["idle_minutes"])
+
+    def test_save_needs_the_password_and_applies_at_once(self):
+        default = control.ENV_DEFAULTS["idle_minutes"]
+        st, out = self.save({"idle_minutes": 7}, password="wrong-pass-123")
+        self.assertEqual(st, 401, out)
+        self.assertEqual(control.CFG["idle_minutes"], default)
+        st, out = self.save({"idle_minutes": "7", "require_invite": True})
+        self.assertEqual(st, 200, out)
+        self.assertEqual(control.CFG["idle_minutes"], 7)
+        self.assertTrue(control.CFG["require_invite"])
+        self.assertTrue(self.field(out, "idle_minutes")["saved"])
+        self.assertEqual(self.call("GET", "/c/api/me", cookie=self.admin)[1]["idle_minutes"], 7)
+        # back to the environment's value
+        st, out = self.save(reset=["idle_minutes"])
+        self.assertEqual(st, 200, out)
+        self.assertEqual(control.CFG["idle_minutes"], default)
+        self.assertFalse(self.field(out, "idle_minutes")["saved"])
+        actions = [r["action"] for r in self.db.q("SELECT action FROM audit")]
+        self.assertIn("settings.change.failed", actions)
+        self.assertEqual(actions.count("settings.change"), 2)
+
+    def test_invalid_values_are_refused_and_nothing_applies(self):
+        before = dict(control.CFG)
+        for changes, field in (
+                ({"idle_minutes": "abc"}, "idle_minutes"),
+                ({"idle_minutes": -1}, "idle_minutes"),
+                ({"idle_minutes": True}, "idle_minutes"),
+                ({"cpus": "nan"}, "cpus"),
+                ({"pids_limit": 10}, "pids_limit"),
+                ({"disk_quota_mb": 100}, "disk_quota_mb"),
+                ({"mem_limit": "100m"}, "mem_limit"),
+                ({"mem_limit": "lots"}, "mem_limit"),
+                ({"webcam_device": "/dev/sda"}, "webcam_device"),
+                ({"r2_endpoint": "ftp://example.com"}, "r2_endpoint"),
+                ({"r2_endpoint": "https://example.com/path"}, "r2_endpoint"),
+                ({"r2_bucket": "UPPER"}, "r2_bucket"),
+                ({"backup_passphrase": "short"}, "backup_passphrase"),
+                ({"backup_passphrase": "line\nbreak-passphrase"}, "backup_passphrase"),
+                ({"require_invite": "yes"}, "require_invite"),
+                # a valid change next to an invalid one must not apply either
+                ({"session_hours": 2, "stop_idle_minutes": "x"}, "stop_idle_minutes")):
+            st, out = self.save(changes)
+            self.assertEqual((st, out.get("field")), (400, field), (changes, out))
+        self.assertEqual(self.save({"nope": 1})[0], 400)
+        self.assertEqual(self.save({"idle_minutes": 5}, reset=["idle_minutes"])[0], 400)
+        self.assertEqual(self.save()[0], 400)
+        self.assertEqual(control.CFG, before)
+        self.assertEqual(self.db.q("SELECT * FROM settings"), [])
+
+    def test_secrets_never_leave_the_server(self):
+        st, out = self.save({"r2_secret_key": "very-secret-value-1",
+                             "backup_passphrase": "passphrase-number-1"})
+        self.assertEqual(st, 200, out)
+        st, out, _ = self.call("GET", "/c/api/settings", cookie=self.admin)
+        text = json.dumps(out)
+        self.assertNotIn("very-secret-value-1", text)
+        self.assertNotIn("passphrase-number-1", text)
+        self.assertTrue(self.field(out, "r2_secret_key")["is_set"])
+        self.assertIsNone(self.field(out, "r2_secret_key")["value"])
+        targets = " ".join(r["target"] for r in self.db.q("SELECT target FROM audit"))
+        self.assertIn("r2_secret_key=(secret)", targets)
+        self.assertNotIn("very-secret-value-1", targets)
+
+    def test_saved_values_survive_a_restart(self):
+        self.save({"stop_idle_minutes": 90, "mem_limit": "2G", "r2_endpoint": "https://r2.example.com/"})
+        self.db.run("INSERT INTO settings(key,value,updated_at) VALUES ('pids_limit','\"bad\"',0)")
+        for key in ("stop_idle_minutes", "mem_limit", "r2_endpoint", "pids_limit"):
+            control.CFG[key] = control.ENV_DEFAULTS[key]
+        control.load_settings()
+        self.assertEqual(control.CFG["stop_idle_minutes"], 90)
+        self.assertEqual(control.CFG["mem_limit"], "2g")
+        self.assertEqual(control.CFG["r2_endpoint"], "https://r2.example.com")
+        self.assertEqual(control.CFG["pids_limit"], control.ENV_DEFAULTS["pids_limit"])  # bad row ignored
+
+    def test_limits_reach_new_desktops(self):
+        self.assertEqual(self.save({"mem_limit": "2g", "cpus": 1.5, "pids_limit": 512})[0], 200)
+        u = self.add_user("nora1")
+        control.ensure_desktop(u)
+        host = self.dock.containers["yourdaas-u-nora1"]["host"]
+        self.assertEqual(host["Memory"], 2 * 1024 ** 3)
+        self.assertEqual(host["NanoCpus"], 1_500_000_000)
+        self.assertEqual(host["PidsLimit"], 512)
+
+    def test_idle_zero_never_suspends(self):
+        control.CFG["idle_minutes"] = 0
+        u = self.add_user("otto1", container="yourdaas-u-otto1", state="running", last_beat=1)
+        control.ensure_desktop(u)
+        self.db.run("UPDATE users SET last_beat=1 WHERE id=?", (u["id"],))
+        control.sweep_idle()
+        self.assertEqual(self.dock.containers["yourdaas-u-otto1"]["state"], "running")
+
+    def test_passphrase_rotation_keeps_old_snapshots_restorable(self):
+        self.assertEqual(self.save({"backup_passphrase": "first-passphrase-1"})[0], 200)
+        self.assertEqual(self.save({"backup_passphrase": "second-passphrase-2"})[0], 200)
+        self.assertEqual(self.save({"backup_passphrase": "third-passphrase-3"})[0], 200)
+        self.assertEqual(control.old_passphrases(), ["second-passphrase-2", "first-passphrase-1"])
+        env = control.restore_env()
+        self.assertIn("SNAP_PASS=third-passphrase-3", env)
+        self.assertIn("SNAP_PASS_1=second-passphrase-2", env)
+        self.assertIn("SNAP_PASS_2=first-passphrase-1", env)
+        # going back to an earlier one takes it off the list
+        self.assertEqual(self.save({"backup_passphrase": "first-passphrase-1"})[0], 200)
+        self.assertEqual(control.old_passphrases(), ["third-passphrase-3", "second-passphrase-2"])
+
+    @unittest.skipUnless(shutil.which("openssl") and shutil.which("tar"), "needs openssl and tar")
+    def test_restore_script_tries_every_passphrase(self):
+        """The real restore shell: a snapshot encrypted with an earlier
+        passphrase restores; with none of the right ones, home is untouched."""
+        root = tempfile.mkdtemp(prefix="yd-restore-")
+        self.addCleanup(shutil.rmtree, root, True)
+        src_dir, data = os.path.join(root, "src"), os.path.join(root, "data")
+        os.makedirs(src_dir)
+        os.makedirs(data)
+        os.makedirs(os.path.join(root, "backup", "7"))
+        with open(os.path.join(src_dir, "file.txt"), "w") as fh:
+            fh.write("from the snapshot")
+        with open(os.path.join(data, "current.txt"), "w") as fh:
+            fh.write("current home")
+        name = "snap-20260101-120000-abc123"
+        plain = os.path.join(root, "plain.tgz")
+        subprocess.run(["tar", "czf", plain, "-C", src_dir, "."], check=True)
+        subprocess.run(["openssl", "enc", "-aes-256-cbc", "-salt", "-pbkdf2", "-pass", "pass:old-passphrase-1",
+                        "-in", plain, "-out", os.path.join(root, "backup", "7", name + ".tgz.enc")],
+                       check=True)
+        cmd = (control.restore_command(7, name).replace("/backup/", root + "/backup/")
+               .replace("/data", data).replace("/tmp/snap.tgz", os.path.join(root, "snap.tgz")))
+
+        def run(*passes):
+            env = {"PATH": os.environ["PATH"]}
+            env.update({("SNAP_PASS" if i == 0 else f"SNAP_PASS_{i}"): p for i, p in enumerate(passes)})
+            return subprocess.run(["sh", "-c", cmd], env=env, capture_output=True, text=True)
+
+        res = run("wrong-passphrase-0", "another-wrong-1")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("passphrase", res.stderr)
+        self.assertEqual(os.listdir(data), ["current.txt"])  # nothing wiped
+        res = run("new-passphrase-2", "wrong-passphrase-0", "old-passphrase-1")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(sorted(os.listdir(data)), ["file.txt"])
+
+    def test_r2_test_button(self):
+        st, out, _ = self.call("POST", "/c/api/settings/r2-test", {}, self.admin)
+        self.assertEqual(st, 409, out)
+        s3 = _FakeS3()
+        self.addCleanup(s3.stop)
+        s3.configure()
+        st, out, _ = self.call("POST", "/c/api/settings/r2-test", {}, self.admin)
+        self.assertEqual(st, 200, out)
+        self.assertEqual(s3.objects, {})  # the probe object was deleted
+        control.CFG["r2_secret_key"] = ""
+        self.assertEqual(self.call("POST", "/c/api/settings/r2-test", {}, self.admin)[0], 409)
+        control.CFG["r2_secret_key"] = "x"
+        s3.stop()
+        st, out, _ = self.call("POST", "/c/api/settings/r2-test", {}, self.admin)
+        self.assertEqual(st, 502, out)
+        st, out, _ = self.call("POST", "/c/api/settings/backup-now", {}, self.admin)
+        self.assertEqual(st, 409, out)  # no passphrase
 
 
 class _FakeS3:

@@ -28,6 +28,8 @@ Target: DaaS for individuals — your PC, anywhere. Linux-only.
 - Disaster recovery: snapshots and the (encrypted) control database in
   R2; lost homes come back from R2 on the next visit.
 - Password change and self-service account deletion (incl. R2 copies).
+- Admin Settings screen: idle times, limits, quotas, backups and R2 at
+  runtime (password-confirmed, write-only secrets, R2 and backup checks).
 
 ## Phase 1 — Accounts & sessions (demo → product)
 
