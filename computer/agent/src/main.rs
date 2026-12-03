@@ -7,9 +7,11 @@
 //! | 7072 | audio bridge: `/out` speaker stream, `/mic` mic injection   |
 //! | 7073 | webcam bridge: `/cam` → v4l2loopback                        |
 //!
-//! None of these has auth of its own: they listen inside the container's
-//! network namespace (published on host loopback in the local stack, never
-//! in production) and every request must pass the Host/Origin guard.
+//! None of these has user auth of its own: they listen inside the
+//! container's network namespace (published on host loopback in the local
+//! stack, never in production), every request must pass the Host/Origin
+//! guard and, when the control plane set `YD_AGENT_TOKEN`, carry that
+//! desktop's secret (see `guard.rs`).
 
 mod files;
 mod guard;

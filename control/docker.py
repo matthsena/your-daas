@@ -58,7 +58,8 @@ class Docker:
             raise
 
     def create_container(self, name, image, binds, network, labels, env=None, host_extra=None, devices=None):
-        host_config = {"Binds": binds, "RestartPolicy": {"Name": "unless-stopped"}}
+        host_config = {"Binds": binds, "RestartPolicy": {"Name": "unless-stopped"},
+                       "NetworkMode": network}
         if devices:
             host_config["Devices"] = devices
         if host_extra:
@@ -88,6 +89,11 @@ class Docker:
     def remove_container(self, ref, force=False):
         q = "?force=1" if force else ""
         self._req("DELETE", f"/containers/{_q(ref)}{q}")
+
+    def list_containers(self, label):
+        """All containers (running or not) carrying `label` (key=value)."""
+        filters = urllib.parse.quote(json.dumps({"label": [label]}))
+        return self._req("GET", f"/containers/json?all=1&filters={filters}") or []
 
     def wait(self, ref, timeout=300):
         c = _UDS(self.sock_path)
@@ -129,17 +135,71 @@ class Docker:
         running desktop per sweep adds up)."""
         return self._req("GET", f"/containers/{_q(ref)}/stats?stream=false&one-shot=true")
 
-    # ---- volumes ----
-    def create_volume(self, name):
+    # ---- images ----
+    def inspect_image(self, name):
         try:
-            return self._req("POST", "/volumes/create", {"Name": name})
+            return self._req("GET", f"/images/{_q(name)}/json")
+        except RuntimeError as e:
+            if " 404 " in str(e):
+                return None
+            raise
+
+    # ---- volumes ----
+    def create_volume(self, name, driver_opts=None):
+        body = {"Name": name}
+        if driver_opts:
+            body["DriverOpts"] = driver_opts
+        try:
+            return self._req("POST", "/volumes/create", body)
         except RuntimeError as e:
             if " 409 " in str(e) or "already exists" in str(e):
                 return {"Name": name}
             raise
 
+    def inspect_volume(self, name):
+        try:
+            return self._req("GET", f"/volumes/{_q(name)}")
+        except RuntimeError as e:
+            if " 404 " in str(e):
+                return None
+            raise
+
     def remove_volume(self, name):
         self._req("DELETE", f"/volumes/{_q(name)}")
+
+    def volume_sizes(self) -> dict:
+        """{volume name: bytes used} from the daemon's disk-usage report
+        (-1 when it could not size one). Walks every volume: call rarely."""
+        out = self._req("GET", "/system/df?type=volume") or {}
+        return {v.get("Name"): int((v.get("UsageData") or {}).get("Size", -1))
+                for v in (out.get("Volumes") or [])}
+
+    # ---- networks ----
+    def inspect_network(self, name):
+        try:
+            return self._req("GET", f"/networks/{_q(name)}")
+        except RuntimeError as e:
+            if " 404 " in str(e):
+                return None
+            raise
+
+    def create_network(self, name, subnet, labels=None):
+        return self._req("POST", "/networks/create", {
+            "Name": name,
+            "Driver": "bridge",
+            "Labels": labels or {},
+            "IPAM": {"Config": [{"Subnet": subnet}]},
+        })
+
+    def remove_network(self, name):
+        self._req("DELETE", f"/networks/{_q(name)}")
+
+    def connect_network(self, network, container):
+        self._req("POST", f"/networks/{_q(network)}/connect", {"Container": container})
+
+    def disconnect_network(self, network, container):
+        self._req("POST", f"/networks/{_q(network)}/disconnect",
+                  {"Container": container, "Force": True})
 
     # ---- state helper ----
     @staticmethod

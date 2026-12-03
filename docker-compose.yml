@@ -43,8 +43,8 @@ services:
       - yourdaas-snapshots:/snapshots
     environment:
       - TZ=${TZ:-}
-      - NET_NAME=${NET_NAME:-your-daas_default}
       - IDLE_MINUTES=${IDLE_MINUTES:-30}
+      - STOP_IDLE_MINUTES=${STOP_IDLE_MINUTES:-240}
       - SESSION_HOURS=${SESSION_HOURS:-24}
       - RATE_LIMIT_ATTEMPTS=${RATE_LIMIT_ATTEMPTS:-20}
       - RATE_LIMIT_WINDOW_SEC=${RATE_LIMIT_WINDOW_SEC:-300}
@@ -56,16 +56,20 @@ services:
       - R2_BUCKET=${R2_BUCKET:-}
       - R2_ACCESS_KEY_ID=${R2_ACCESS_KEY_ID:-}
       - R2_SECRET_ACCESS_KEY=${R2_SECRET_ACCESS_KEY:-}
+      - R2_REGION=${R2_REGION:-auto}
+      - DB_BACKUP_HOURS=${DB_BACKUP_HOURS:-6}
       - USER_NET_MB=${USER_NET_MB:-0}
       - USER_DISK_QUOTA_MB=${USER_DISK_QUOTA_MB:-}
       - USER_MEM_LIMIT=${USER_MEM_LIMIT:-}
       - USER_NANO_CPUS=${USER_NANO_CPUS:-}
+      - USER_PIDS_LIMIT=${USER_PIDS_LIMIT:-4096}
+      - USER_NET_POOL=${USER_NET_POOL:-10.213.0.0/16}
       - WEBCAM_DEVICE=${WEBCAM_DEVICE:-}
     restart: unless-stopped
 
-# Fixed network name: control attaches every user computer to NET_NAME,
-# which must not depend on the checkout directory (compose would derive
-# "<dir>_default"). The default keeps existing deployments on their network.
+# Fixed network name, independent of the checkout directory (compose would
+# derive "<dir>_default"). User desktops are NOT on it: control gives each
+# one a private network (USER_NET_POOL) and joins it.
 networks:
   default:
     name: ${NET_NAME:-your-daas_default}

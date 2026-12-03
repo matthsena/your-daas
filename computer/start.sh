@@ -7,6 +7,32 @@ export LANG="${LANG:-C.UTF-8}"
 export LC_ALL="${LC_ALL:-C.UTF-8}"
 USER_HOME="$HOME"
 mkdir -p "$USER_HOME" /tmp/yourdaas /tmp/.X11-unix
+
+# The control plane's per-desktop secret is meant for the agent alone: keep
+# it out of the session's environment, which every desktop app inherits.
+AGENT_TOKEN="${YD_AGENT_TOKEN:-}"
+unset YD_AGENT_TOKEN
+
+# This script is PID 1, and PID 1 ignores SIGTERM unless it handles it:
+# `docker stop` (idle cold stop, restore, reset) would wait out its timeout
+# and SIGKILL the session. Pass the signal on so apps exit cleanly (Brave
+# saves its session), then leave; the kernel reaps whatever is left.
+on_term() {
+  trap - TERM INT
+  kill -TERM -1 2>/dev/null
+  for _ in $(seq 1 25); do
+    alive=0
+    for p in /proc/[0-9]*; do
+      [[ "${p#/proc/}" == "$$" ]] && continue
+      [[ "$(cut -d' ' -f3 "$p/stat" 2>/dev/null)" == "Z" ]] && continue
+      [[ -e "$p/stat" ]] && alive=1 && break
+    done
+    [[ "$alive" -eq 0 ]] && break
+    sleep 0.2
+  done
+  exit 0
+}
+trap on_term TERM INT
 cd "$USER_HOME"
 
 rm -f /tmp/.X1-lock /tmp/.X11-unix/X1
@@ -160,14 +186,17 @@ x11vnc -display :1 -forever -shared -nopw -listen 127.0.0.1 -rfbport 5900 -xkb -
 # without its viewer for good.
 (
   while true; do
-    YD_NOVNC_ROOT=/usr/share/novnc yourdaas-agent
+    YD_AGENT_TOKEN="$AGENT_TOKEN" YD_NOVNC_ROOT=/usr/share/novnc yourdaas-agent
     echo "yourdaas-agent exited ($?), restarting" >&2
     sleep 1
   done
 ) >/tmp/yourdaas/agent.log 2>&1 &
 
+# Sleep in the background and wait for it: a foreground sleep would hold
+# the TERM trap until it returned.
 while kill -0 "$XVFB_PID" 2>/dev/null; do
-  sleep 2
+  sleep 2 &
+  wait $!
 done
 echo "Xvfb exited" >&2
 exit 1

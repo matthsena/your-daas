@@ -58,14 +58,33 @@ autocutsel ×2 bridges X CLIPBOARD ↔ CUTBUFFER ↔ PRIMARY
 
 ## Control plane model
 
-- One computer container per user (`yourdaas-u-<name>`, volume `...-home`),
-  spawned at registration, no published ports (reachable only via control).
+- One computer container per user (`yourdaas-u-<name>`, volume `...-home`,
+  network `...-net`), spawned at registration, no published ports
+  (reachable only via control, which joins each user network). Control
+  sends the desktop's secret (`X-YD-Agent-Token`) on every proxied request;
+  desktops run without capabilities and with `no-new-privileges`.
 - Sessions: password → 5-min ticket → TOTP → 24h HttpOnly cookie.
-- Idle: web beacons genuine input (60s throttle); sweeper `pause`s past
-  `IDLE_MINUTES` (default 30). Suspended desktops fail closed (409) until resume.
+- Idle: web beacons genuine input (60s throttle); the sweeper `pause`s past
+  `IDLE_MINUTES` (default 30: instant resume, RAM kept) and `stop`s past
+  `STOP_IDLE_MINUTES` (default 240: RAM freed). Paused or stopped desktops
+  fail closed (409 with `action`); opening the app (or `session/ensure`)
+  resumes or cold-starts the desktop and waits until its VNC server is up.
+  A stopped desktop whose definition changed (new image, new limits) is
+  recreated at that point: the home is a volume, nothing else is kept.
 - Snapshots: pause → tar volume (optionally encrypted) → unpause; manual
-  and automatic snapshots are capped separately. Restore stops the
-  container, verifies the archive, then wipes/extracts and starts it again.
+  and automatic snapshots are capped separately, and the evicted ones are
+  deleted in R2 too. Restore stops the container, verifies the archive,
+  then wipes/extracts and starts it again.
+- Off-host copies (R2): every snapshot, plus the control database
+  (encrypted, every `DB_BACKUP_HOURS` and soon after each snapshot). A home
+  volume that is missing while its owner has snapshots is rebuilt from the
+  newest one still available (downloaded from R2 if needed) on the next
+  visit; `server.py recover-db` brings the database back on a new host.
+- Disk: `USER_DISK_QUOTA_MB` creates size-limited home volumes when the
+  host supports it (XFS project quotas), otherwise it is measured and
+  enforced on uploads and snapshots.
+- Accounts: password change (other sessions end) and self-service
+  deletion (desktop, home, network and snapshots, here and in R2).
 - Shares (`#/s/<token>`, view|control, TTL): view mode is **protocol-enforced**
   — the WS relay parses the RFB stream and forwards only display requests
   (no Key/Pointer/CutText); `/mic`, `/video` and the file API are refused.

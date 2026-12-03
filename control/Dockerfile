@@ -14,7 +14,6 @@ ENV CONTROL_DB=/data/control.db \
     PORT=8080 \
     COMPUTER_IMAGE=yourdaas/computer:local \
     HELPER_IMAGE=yourdaas/computer:local \
-    NET_NAME=your-daas_default \
     IDLE_MINUTES=30 \
     SESSION_HOURS=24 \
     SWEEP_SEC=60 \

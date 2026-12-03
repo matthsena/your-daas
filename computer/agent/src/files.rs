@@ -194,8 +194,17 @@ async fn unknown_route() -> Response {
     error(MISSING, "unknown route")
 }
 
-async fn health() -> Response {
-    json_response(OK, json!({ "ok": true }))
+/// `vnc`: the desktop's VNC server accepts connections, i.e. the screen
+/// is ready. The control plane polls this while a desktop cold-starts.
+async fn health(Ax(st): Ax<State>) -> Response {
+    let target = st.cfg().vnc_target.clone();
+    let vnc = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        tokio::net::TcpStream::connect(target),
+    )
+    .await
+    .is_ok_and(|conn| conn.is_ok());
+    json_response(OK, json!({ "ok": true, "vnc": vnc }))
 }
 
 async fn blocking<F>(f: F) -> Response

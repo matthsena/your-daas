@@ -18,16 +18,27 @@ Target: DaaS for individuals — your PC, anywhere. Linux-only.
   for sync tooling; pasted files land on the remote Desktop.
 - Virtual PDF printer (user-mode CUPS, prints to ~/PDF) and a webcam
   bridge (browser camera -> v4l2loopback, host setup in docs/WEBCAM.md).
-- Quotas: memory/CPU at create time, disk quota on uploads, and
-  metered bandwidth with pause-at-cap.
+- Quotas: memory/CPU/process caps (on by default in prod), disk quota
+  (hard on XFS project quotas, measured elsewhere) and metered bandwidth
+  with pause-at-cap.
+- Real per-user isolation: a private network per desktop, a per-desktop
+  agent token, no capabilities / no-new-privileges.
+- Idle desktops pause, then stop (RAM freed) and cold-start on the next
+  visit, picking up a new image.
+- Disaster recovery: snapshots and the (encrypted) control database in
+  R2; lost homes come back from R2 on the next visit.
+- Password change and self-service account deletion (incl. R2 copies).
 
 ## Phase 1 — Accounts & sessions (demo → product)
 
 - [x] Signup/login + 2FA, one container per user from this image.
 - [ ] Per-user subdomains (`user.<domain>`) via reverse proxy + tunnel.
 - [x] Idle suspend/resume (the margin lever — idle desktops must freeze).
+- [x] Idle stop after a longer idle (RAM freed) with cold start on return.
 - [x] Remove passwordless sudo (desktop image ships no sudo at all).
-- [ ] Auth on the file API (today: network isolation + Host/Origin guard).
+- [x] Auth on the agent's services (per-desktop token from control, plus
+  network isolation and the Host/Origin guard).
+- [ ] 2FA recovery (backup codes) and admin-side account reset.
 
 ## Phase 2 — Feels like my PC
 

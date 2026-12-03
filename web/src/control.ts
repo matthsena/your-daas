@@ -19,11 +19,15 @@ async function post(path: string, body?: unknown): Promise<Response> {
 
 export interface Me {
   user: { id: number; username: string; is_admin: boolean };
-  container: { name: string | null; state: string; suspended: boolean };
+  container: { name: string | null; state: string; suspended: boolean; stopped: boolean };
   base: string;
   idle_minutes: number;
+  stop_idle_minutes: number;
   net_used_bytes: number;
   net_quota_mb: number;
+  disk_used_bytes: number; // -1: not measured yet
+  disk_quota_mb: number;
+  disk_quota_mode?: "off" | "hard" | "soft" | "unknown"; // admins only
 }
 
 export async function fetchMe(): Promise<Me> {
@@ -92,8 +96,19 @@ export async function resumeDesktop(): Promise<{ state: string }> {
   return ctlJson(await post("/c/api/session/resume"));
 }
 
+// Starts a suspended or stopped desktop and waits (server side, up to
+// BOOT_TIMEOUT_SEC) for its screen; "starting" means still booting.
 export async function ensureDesktop(): Promise<{ state: string }> {
   return ctlJson(await post("/c/api/session/ensure"));
+}
+
+export async function changePassword(current_password: string, new_password: string): Promise<void> {
+  await ctlJson(await post("/c/api/me/password", { current_password, new_password }));
+}
+
+// Removes the desktop, its home and every snapshot (here and in R2).
+export async function deleteAccount(password: string, code: string): Promise<void> {
+  await ctlJson(await post("/c/api/me/delete", { password, code }));
 }
 
 export async function resetDesktop(): Promise<void> {
@@ -106,6 +121,8 @@ export interface Snapshot {
   size: number;
   created_at: number;
   note: string;
+  kind: "manual" | "auto";
+  r2: number; // 1: also stored off-host (R2)
 }
 
 export async function listSnapshots(): Promise<Snapshot[]> {
@@ -174,7 +191,8 @@ export async function listAudit(all = false): Promise<AuditRow[]> {
 export function fmtSize(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
 }
 
 export function fmtTime(ts: number): string {

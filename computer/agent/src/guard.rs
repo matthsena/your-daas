@@ -13,6 +13,12 @@
 //!
 //! Custom setups extend both lists with comma-separated hostnames in
 //! `YD_ALLOWED_HOSTS` / `YD_ALLOWED_ORIGINS`.
+//!
+//! In the multi-user stack the control plane also gives every desktop a
+//! secret (`YD_AGENT_TOKEN`) and sends it on each proxied request
+//! (`X-YD-Agent-Token`). With it set, a request without the right token
+//! is refused whatever its Host: another tenant who somehow reaches this
+//! container over the network still cannot use its services.
 
 use std::collections::HashSet;
 
@@ -23,9 +29,13 @@ use axum::response::{IntoResponse, Response};
 
 const LOOPBACK: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 
+/// Header carrying the control plane's per-desktop secret.
+pub const TOKEN_HEADER: &str = "x-yd-agent-token";
+
 pub struct Guard {
     hosts: HashSet<String>,
     origins: HashSet<String>,
+    token: Option<Vec<u8>>,
 }
 
 impl Guard {
@@ -33,6 +43,11 @@ impl Guard {
         Guard {
             hosts: list_env("YD_ALLOWED_HOSTS"),
             origins: list_env("YD_ALLOWED_ORIGINS"),
+            token: std::env::var("YD_AGENT_TOKEN")
+                .ok()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .map(String::into_bytes),
         }
     }
 
@@ -41,6 +56,23 @@ impl Guard {
         Guard {
             hosts: hosts.iter().map(|s| s.to_string()).collect(),
             origins: origins.iter().map(|s| s.to_string()).collect(),
+            token: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_token(token: &str) -> Self {
+        Guard {
+            token: Some(token.as_bytes().to_vec()),
+            ..Guard::with_lists(&[], &[])
+        }
+    }
+
+    /// No token configured (single-user stack): nothing to check.
+    pub fn token_allowed(&self, sent: Option<&[u8]>) -> bool {
+        match &self.token {
+            None => true,
+            Some(want) => sent.is_some_and(|got| ct_eq(got, want)),
         }
     }
 
@@ -69,11 +101,20 @@ impl Guard {
             None => Ok(None),
             Some(v) => v.to_str().map(Some),
         };
+        let token = headers.get(TOKEN_HEADER).map(|v| v.as_bytes());
         match (get(header::HOST), get(header::ORIGIN)) {
-            (Ok(host), Ok(origin)) => self.host_allowed(host) && self.origin_allowed(origin),
+            (Ok(host), Ok(origin)) => {
+                self.host_allowed(host) && self.origin_allowed(origin) && self.token_allowed(token)
+            }
             _ => false,
         }
     }
+}
+
+/// Constant-time comparison: the time taken must not reveal how much of
+/// a guessed token was right.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn list_env(var: &str) -> HashSet<String> {
@@ -196,5 +237,31 @@ mod tests {
         }
         assert!(g.origin_allowed(None) && g.origin_allowed(Some("")));
         assert!(g.host_allowed(Some("lan.box:7071")));
+    }
+
+    #[test]
+    fn agent_token() {
+        let open = Guard::with_lists(&[], &[]);
+        assert!(open.token_allowed(None));
+        assert!(open.token_allowed(Some(b"anything")));
+
+        let g = Guard::with_token("s3cret-token");
+        assert!(g.token_allowed(Some(b"s3cret-token")));
+        for bad in [
+            None,
+            Some(&b""[..]),
+            Some(b"s3cret-toke"),
+            Some(b"s3cret-tokeN"),
+        ] {
+            assert!(!g.token_allowed(bad), "{bad:?}");
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "yourdaas-u-bob:7071".parse().unwrap());
+        assert!(!g.allowed(&headers), "service Host alone is not enough");
+        headers.insert(TOKEN_HEADER, "s3cret-token".parse().unwrap());
+        assert!(g.allowed(&headers));
+        headers.insert(header::HOST, "evil.example".parse().unwrap());
+        assert!(!g.allowed(&headers), "token does not bypass the Host check");
     }
 }

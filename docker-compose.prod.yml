@@ -17,6 +17,11 @@ services:
     environment:
       # Production is HTTPS-only (Cloudflare): session cookies get Secure.
       - COOKIE_SECURE=${COOKIE_SECURE:-1}
+      # One user must not be able to starve the host: capped by default here
+      # (set to empty in .env to lift a cap).
+      - USER_MEM_LIMIT=${USER_MEM_LIMIT-4g}
+      - USER_NANO_CPUS=${USER_NANO_CPUS-2000000000}
+      - USER_DISK_QUOTA_MB=${USER_DISK_QUOTA_MB-20480}
   cloudflared:
     image: cloudflare/cloudflared:latest
     command: tunnel --no-autoupdate run

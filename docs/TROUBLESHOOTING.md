@@ -91,6 +91,22 @@ on the other.
   recognize those iframe allow-tokens; clipboard inside the viewer is
   degraded there. Chrome is the verified path (see `docs/CLIPBOARD.md`).
 
+## Multi-user desktops
+
+- **"Your desktop is turned off"**: it was stopped after `STOP_IDLE_MINUTES`
+  without input. *Start desktop* (or reloading the app) cold-starts it in a
+  few seconds; files are kept, apps that were open are not.
+- **`USER_NET_POOL holds N desktops`**: every desktop takes a /28 of the
+  pool, picked by user id. Widen the pool (e.g. a /15) or pick a free range.
+- **Network create fails with "Pool overlaps"**: the pool collides with
+  another Docker network or a host route; set `USER_NET_POOL` to a free
+  range and restart control.
+- **"recovering the home from snap-... failed" when opening a desktop**: its home volume was
+  missing and the snapshot restore failed (R2 unreachable, wrong
+  `BACKUP_PASSPHRASE`). Nothing was written; fix the cause and reload.
+- **Disk quota mode "soft"**: Docker's volumes are not on XFS with project
+  quotas; see deploy/VPS.md.
+
 ## Slimming rules (earned the hard way)
 
 - `x11-utils` was cut once and **re-added**: `start.sh` gates the boot on

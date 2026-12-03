@@ -13,11 +13,14 @@ import importlib.util
 import json
 import os
 import re
+import secrets
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import ThreadingHTTPServer
 
@@ -286,20 +289,6 @@ class ControlLogicTests(unittest.TestCase):
             control.CFG["cookie_secure"] = old
 
 
-class _FakeDock:
-    def create_volume(self, name):
-        return {"Name": name}
-
-    def inspect_container(self, name):
-        return {"State": {"Running": True, "Status": "running"}}
-
-    def create_container(self, *a, **k):
-        return "fake-id"
-
-    def start(self, ref):
-        pass
-
-
 class InviteFlowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -309,7 +298,9 @@ class InviteFlowTests(unittest.TestCase):
         os.close(fd)
         ctl_db.init(cls.db_path)
         cls._real_dock = control.dock
-        control.dock = _FakeDock()
+        control.dock = _FakeDocker()
+        cls._saved_self = control._self_id
+        control._self_id = "ctl-id"
         cls.srv, cls.port = _serve(control.Handler)
         control._rate_hits.clear()
 
@@ -317,6 +308,7 @@ class InviteFlowTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.srv.shutdown()
         control.dock = cls._real_dock
+        control._self_id = cls._saved_self
         control.CFG["require_invite"] = False
         os.unlink(cls.db_path)
 
@@ -967,7 +959,10 @@ class AgentServiceTests(unittest.TestCase):
 
 
 class ControlToAgentTests(unittest.TestCase):
-    """The real control proxy in front of the real agent."""
+    """The real control proxy in front of the real agent, which (as in every
+    per-user desktop) only serves requests carrying its token."""
+
+    TOKEN = "bob-agent-token-0123456789abcdef"
 
     @classmethod
     def setUpClass(cls):
@@ -976,13 +971,14 @@ class ControlToAgentTests(unittest.TestCase):
         with open(os.path.join(cls.root, "yourdaas.html"), "w") as fh:
             fh.write("<!doctype html>\n")
         cls.agent = Agent(YD_VNC_TARGET=f"127.0.0.1:{cls.vnc.port}", YD_NOVNC_ROOT=cls.root,
-                          YD_VIDEO_DEVICE=os.path.join(cls.root, "no-video0"))
+                          YD_VIDEO_DEVICE=os.path.join(cls.root, "no-video0"),
+                          YD_AGENT_TOKEN=cls.TOKEN)
         db = _ctl_db()
         fd, cls.db_path = tempfile.mkstemp(suffix=".db")
         os.close(fd)
         db.init(cls.db_path)
-        uid = db.run("INSERT INTO users(username,pass_hash,pass_salt,totp_secret,created_at,last_beat)"
-                     " VALUES ('bob','x','00','A',0,0)")
+        uid = db.run("INSERT INTO users(username,pass_hash,pass_salt,totp_secret,created_at,last_beat,"
+                     "agent_token) VALUES ('bob','x','00','A',0,0,?)", (cls.TOKEN,))
         for token, mode in (("yds_bobview01", "view"), ("yds_bobctrl01", "control")):
             db.run("INSERT INTO shares(token,owner_id,mode,created_at,expires_at) VALUES (?,?,?,?,?)",
                    (token, uid, mode, 0, db.now() + 3600))
@@ -1042,6 +1038,32 @@ class ControlToAgentTests(unittest.TestCase):
         finally:
             s.close()
 
+    def test_agent_refuses_requests_without_its_token(self):
+        # What another tenant who reached this container would send: a
+        # Host the guard accepts, but no (or a guessed) token.
+        p = self.agent.ports
+        for headers in ({"Host": "yourdaas-u-bob:7071"},
+                        {"Host": "yourdaas-u-bob:7071", "X-YD-Agent-Token": "guess"}):
+            status, _ = _req(p["file-api"], "GET", "/api/files", headers=headers)
+            self.assertEqual(status, 403, headers)
+            for svc, path in (("vnc", "/yourdaas.html"), ("audio", "/out"), ("video", "/cam")):
+                status, _ = _req(p[svc], "GET", path, headers=headers)
+                self.assertEqual(status, 403, (svc, headers))
+            no_host = {k: v for k, v in headers.items() if k != "Host"}  # loopback Host
+            s, _f, head = _ws_connect(p["vnc"], "/websockify", no_host)
+            s.close()
+            self.assertIn(" 403 ", head.split("\r\n", 1)[0])
+        status, body = _req(p["file-api"], "GET", "/api/health",
+                            headers={"X-YD-Agent-Token": self.TOKEN})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"ok": True, "vnc": True})  # screen is up
+
+    def test_client_cannot_supply_its_own_agent_token(self):
+        # A forged header is replaced, never forwarded alongside the real one.
+        st, _ = _req(self.port, "GET", "/u/bob/api/files?token=yds_bobctrl01",
+                     headers={"X-YD-Agent-Token": "forged"})
+        self.assertEqual(st, 200)
+
 
 # ---------- control: snapshots, metering, rate-limit housekeeping ----------
 
@@ -1077,6 +1099,665 @@ class ControlHousekeepingTests(unittest.TestCase):
         control.prune_rate_hits(now=10_000.0 + 1)
         self.assertEqual(list(control._rate_hits), ["login:5.6.7.8"])
         control._rate_hits.clear()
+
+
+# ---------- control: per-user isolation, cold start, account, quota, R2 ----------
+
+class _FakeDocker:
+    """In-memory Docker Engine: containers, volumes, networks and images,
+    with the error strings control matches on (404/409, quota support)."""
+
+    def __init__(self, quota=False):
+        self.containers = {}
+        self.volumes = {}
+        self.networks = {}
+        self.image_id = "sha256:image-1"
+        self.quota = quota
+        self.sizes = {}
+
+    @staticmethod
+    def _err(code, what):
+        return RuntimeError(f"docker fake: {code} {what!r}")
+
+    def _container(self, ref):
+        for name, c in self.containers.items():
+            if ref in (name, c["Id"]):
+                return name, c
+        raise self._err(404, f"no such container {ref}")
+
+    def inspect_container(self, ref):
+        try:
+            name, c = self._container(ref)
+        except RuntimeError:
+            return None
+        st = c["state"]
+        return {"Id": c["Id"], "Name": "/" + name,
+                "State": {"Running": st in ("running", "paused"), "Paused": st == "paused",
+                          "Status": st},
+                "Config": {"Labels": dict(c["labels"]), "Env": list(c["env"])},
+                "HostConfig": dict(c["host"]),
+                "NetworkSettings": {"Networks": {n: {} for n in c["nets"]}}}
+
+    def create_container(self, name, image, binds, network, labels, env=None, host_extra=None,
+                         devices=None):
+        if name in self.containers:
+            raise self._err(409, "name in use")
+        if network not in self.networks:
+            raise self._err(404, f"network {network} not found")
+        cid = f"{name}-{len(self.containers)}-{secrets.token_hex(2)}"
+        self.containers[name] = {"Id": cid, "image": self.image_id, "binds": binds,
+                                 "labels": labels, "env": env or [], "host": host_extra or {},
+                                 "nets": {network}, "state": "created"}
+        self.networks[network]["containers"].add(cid)
+        return cid
+
+    def start(self, ref):
+        self._container(ref)[1]["state"] = "running"
+
+    def stop(self, ref, timeout=10):
+        c = self._container(ref)[1]
+        if c["state"] == "paused":
+            raise self._err(409, "container is paused")
+        c["state"] = "exited"
+
+    def pause(self, ref):
+        self._container(ref)[1]["state"] = "paused"
+
+    def unpause(self, ref):
+        c = self._container(ref)[1]
+        if c["state"] != "paused":
+            raise self._err(409, "not paused")
+        c["state"] = "running"
+
+    def remove_container(self, ref, force=False):
+        name, c = self._container(ref)
+        for n in c["nets"]:
+            self.networks.get(n, {"containers": set()})["containers"].discard(c["Id"])
+        del self.containers[name]
+
+    def inspect_image(self, name):
+        return {"Id": self.image_id}
+
+    def create_volume(self, name, driver_opts=None):
+        if driver_opts and "size" in driver_opts and not self.quota:
+            raise self._err(500, "quota size requested but no quota support")
+        self.volumes.setdefault(name, dict(driver_opts or {}))
+        return {"Name": name}
+
+    def inspect_volume(self, name):
+        return {"Name": name, "Options": self.volumes[name]} if name in self.volumes else None
+
+    def remove_volume(self, name):
+        if name not in self.volumes:
+            raise self._err(404, "no such volume")
+        if any(name + ":" in b for c in self.containers.values() for b in c["binds"]):
+            raise self._err(409, "volume is in use")
+        del self.volumes[name]
+
+    def volume_sizes(self):
+        return dict(self.sizes)
+
+    def list_containers(self, label):
+        key, value = label.split("=", 1)
+        return [{"Id": c["Id"], "Names": ["/" + n], "State": c["state"],
+                 "Created": c.get("created", 0)}
+                for n, c in self.containers.items() if c["labels"].get(key) == value]
+
+    def inspect_network(self, name):
+        n = self.networks.get(name)
+        return None if n is None else {"Name": name, "Containers": {c: {} for c in n["containers"]}}
+
+    def create_network(self, name, subnet, labels=None):
+        if name in self.networks:
+            raise self._err(409, "network exists")
+        if any(n["subnet"] == subnet for n in self.networks.values()):
+            raise self._err(403, "pool overlaps")
+        self.networks[name] = {"subnet": subnet, "containers": set()}
+
+    def remove_network(self, name):
+        if name not in self.networks:
+            raise self._err(404, "no such network")
+        if self.networks[name]["containers"]:
+            raise self._err(403, "has active endpoints")
+        del self.networks[name]
+
+    def _cid(self, ref):
+        try:
+            return self._container(ref)[1]["Id"]
+        except RuntimeError:
+            return ref  # control's own id
+
+    def connect_network(self, network, container):
+        cid = self._cid(container)
+        if cid in self.networks[network]["containers"]:
+            raise self._err(403, "endpoint already exists in network")
+        self.networks[network]["containers"].add(cid)
+        if cid != container or container in self.containers:
+            self._container(container)[1]["nets"].add(network)
+
+    def disconnect_network(self, network, container):
+        if network not in self.networks:
+            raise self._err(404, "no such network")
+        cid = self._cid(container)
+        self.networks[network]["containers"].discard(cid)
+        try:
+            self._container(container)[1]["nets"].discard(network)
+        except RuntimeError:
+            pass
+
+    def add_legacy_container(self, name, network, state="running"):
+        """A desktop as created before per-user networks."""
+        self.networks.setdefault(network, {"subnet": "172.30.0.0/16", "containers": set()})
+        self.containers[name] = {"Id": f"{name}-legacy", "image": self.image_id, "binds": [],
+                                 "labels": {}, "env": [], "host": {}, "nets": {network},
+                                 "state": state}
+        self.networks[network]["containers"].add(f"{name}-legacy")
+
+
+class _ControlFixture(unittest.TestCase):
+    """Fresh control db, fake Docker, temp snapshot dir; CFG restored after."""
+
+    CFG_KEYS = ("disk_quota_mb", "stop_idle_minutes", "boot_timeout_sec", "snap_dir",
+                "r2_endpoint", "r2_bucket", "r2_access_key", "r2_secret_key",
+                "backup_passphrase", "db", "user_net_pool", "pids_limit")
+
+    def setUp(self):
+        self.db = _ctl_db()
+        fd, self.db_path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        self.db.init(self.db_path)
+        self._cfg = {k: control.CFG[k] for k in self.CFG_KEYS}
+        self._saved = (control.dock, control._self_id, control._quota_mode,
+                       control.helper_run_volumes)
+        self.dock = control.dock = _FakeDocker()
+        control._self_id = "ctl-id"
+        control._quota_mode = None
+        control.CFG["snap_dir"] = tempfile.mkdtemp(prefix="yd-snaps-")
+        control.CFG["r2_endpoint"] = ""
+        control._rate_hits.clear()
+        self.helper_calls = []
+        control.helper_run_volumes = self._fake_helper
+
+    def tearDown(self):
+        (control.dock, control._self_id, control._quota_mode,
+         control.helper_run_volumes) = self._saved
+        control.CFG.update(self._cfg)
+        os.unlink(self.db_path)
+
+    def _fake_helper(self, data_volume, cmd, env=None):
+        self.helper_calls.append((data_volume, cmd, env))
+        return ""
+
+    def add_user(self, name, **cols):
+        cols = {"pass_hash": "x", "pass_salt": "00", "totp_secret": "A", "created_at": 0,
+                "last_beat": self.db.now(), **cols}
+        keys = ", ".join(["username"] + list(cols))
+        marks = ", ".join("?" * (len(cols) + 1))
+        uid = self.db.run(f"INSERT INTO users({keys}) VALUES ({marks})", (name, *cols.values()))
+        return self.user(uid)
+
+    def user(self, uid):
+        return self.db.q("SELECT * FROM users WHERE id=?", (uid,), one=True)
+
+
+class IsolationTests(_ControlFixture):
+    def test_each_desktop_gets_a_private_network_and_no_privileges(self):
+        alice = self.add_user("alice")
+        bob = self.add_user("bobby")
+        self.assertEqual(control.ensure_desktop(alice), "running")
+        self.assertEqual(control.ensure_desktop(bob), "running")
+        a = self.dock.containers["yourdaas-u-alice"]
+        b = self.dock.containers["yourdaas-u-bobby"]
+        self.assertEqual(a["nets"], {"yourdaas-u-alice-net"})
+        self.assertEqual(b["nets"], {"yourdaas-u-bobby-net"})
+        nets = self.dock.networks
+        self.assertEqual(nets["yourdaas-u-alice-net"]["subnet"], f"10.213.0.{16 * alice['id']}/28")
+        self.assertEqual(nets["yourdaas-u-alice-net"]["containers"], {a["Id"], "ctl-id"})
+        self.assertEqual(nets["yourdaas-u-bobby-net"]["containers"], {b["Id"], "ctl-id"})
+        self.assertEqual(a["host"]["CapDrop"], ["ALL"])
+        self.assertEqual(a["host"]["SecurityOpt"], ["no-new-privileges:true"])
+        self.assertEqual(a["host"]["PidsLimit"], 4096)
+        token = self.user(alice["id"])["agent_token"]
+        self.assertEqual(len(token), 48)
+        self.assertIn(f"YD_AGENT_TOKEN={token}", a["env"])
+        self.assertNotEqual(token, self.user(bob["id"])["agent_token"])
+
+    def test_existing_desktops_leave_the_shared_network(self):
+        alice = self.add_user("alice", container="yourdaas-u-alice", volume="yourdaas-u-alice-home",
+                              state="running")
+        self.dock.add_legacy_container("yourdaas-u-alice", "your-daas_default")
+        control.reconcile_isolation()
+        c = self.dock.containers["yourdaas-u-alice"]
+        self.assertEqual(c["nets"], {"yourdaas-u-alice-net"})
+        self.assertNotIn(c["Id"], self.dock.networks["your-daas_default"]["containers"])
+        # running desktops are moved, not restarted
+        self.assertEqual(c["state"], "running")
+        self.assertEqual(control.sync_container_state(self.user(alice["id"])), "running")
+
+    def test_subnets_come_from_the_pool_by_user_id(self):
+        self.assertEqual(control.user_subnet(1), "10.213.0.16/28")
+        self.assertEqual(control.user_subnet(4095), "10.213.255.240/28")
+        with self.assertRaises(RuntimeError):
+            control.user_subnet(4096)
+        control.CFG["user_net_pool"] = "10.9.0.0/27"
+        self.assertEqual(control.user_subnet(1), "10.9.0.16/28")
+        with self.assertRaises(RuntimeError):
+            control.user_subnet(2)
+        control.CFG["user_net_pool"] = "10.9.0.0/29"
+        with self.assertRaises(RuntimeError):
+            control.user_subnet(1)
+
+
+class ColdStartTests(_ControlFixture):
+    def test_idle_desktops_are_stopped(self):
+        control.CFG["stop_idle_minutes"] = 60
+        old = self.db.now() - 2 * 3600
+        idle = self.add_user("idle1", last_beat=old)
+        busy = self.add_user("busy1")
+        for u in (idle, busy):
+            control.ensure_desktop(u)
+        self.db.run("UPDATE users SET last_beat=? WHERE id=?", (old, idle["id"]))
+        self.dock.pause("yourdaas-u-idle1")
+        self.db.run("UPDATE users SET state='paused' WHERE id=?", (idle["id"],))
+        control.sweep_stop_idle()
+        self.assertEqual(self.dock.containers["yourdaas-u-idle1"]["state"], "exited")
+        self.assertEqual(self.user(idle["id"])["state"], "exited")
+        self.assertEqual(self.dock.containers["yourdaas-u-busy1"]["state"], "running")
+        rows = self.db.q("SELECT action FROM audit WHERE target='yourdaas-u-idle1'")
+        self.assertIn({"action": "desktop.stop-idle"}, rows)
+
+    def test_stop_idle_zero_never_stops(self):
+        control.CFG["stop_idle_minutes"] = 0
+        u = self.add_user("idle2")
+        control.ensure_desktop(u)
+        self.db.run("UPDATE users SET last_beat=0 WHERE id=?", (u["id"],))
+        control.sweep_stop_idle()
+        self.assertEqual(self.dock.containers["yourdaas-u-idle2"]["state"], "running")
+
+    def test_cold_start_recreates_an_outdated_stopped_desktop(self):
+        u = self.add_user("carol")
+        control.ensure_desktop(u)
+        first = self.dock.containers["yourdaas-u-carol"]["Id"]
+        token1 = self.user(u["id"])["agent_token"]
+        self.dock.stop("yourdaas-u-carol")
+        # same definition: just started again
+        self.assertEqual(control.ensure_desktop(self.user(u["id"])), "running")
+        self.assertEqual(self.dock.containers["yourdaas-u-carol"]["Id"], first)
+        # a new image while it is running: left alone
+        self.dock.image_id = "sha256:image-2"
+        control.ensure_desktop(self.user(u["id"]))
+        self.assertEqual(self.dock.containers["yourdaas-u-carol"]["Id"], first)
+        # ...and picked up at its next cold start, with a fresh token
+        self.dock.stop("yourdaas-u-carol")
+        self.assertEqual(control.ensure_desktop(self.user(u["id"])), "running")
+        c = self.dock.containers["yourdaas-u-carol"]
+        self.assertNotEqual(c["Id"], first)
+        self.assertEqual(c["image"], "sha256:image-2")
+        self.assertNotEqual(self.user(u["id"])["agent_token"], token1)
+        self.assertIn("yourdaas-u-carol-home", self.dock.volumes)  # the home survives
+
+    def test_paused_desktop_resumes_on_ensure(self):
+        u = self.add_user("dave1")
+        control.ensure_desktop(u)
+        self.dock.pause("yourdaas-u-dave1")
+        self.assertEqual(control.ensure_desktop(self.user(u["id"])), "running")
+        self.assertEqual(self.dock.containers["yourdaas-u-dave1"]["state"], "running")
+
+    def test_ensure_waits_for_the_screen(self):
+        u = self.add_user("erin1")
+        answers = iter([False, False, True])
+        saved = control.desktop_ready
+        control.desktop_ready = lambda user: next(answers)
+        try:
+            self.assertEqual(control.ensure_desktop(u, wait=True), "running")
+            control.desktop_ready = lambda user: False
+            control.CFG["boot_timeout_sec"] = 0
+            self.assertEqual(control.ensure_desktop(self.user(u["id"]), wait=True), "starting")
+        finally:
+            control.desktop_ready = saved
+
+    def test_proxy_answers_409_for_a_stopped_desktop(self):
+        u = self.add_user("frank")
+        control.ensure_desktop(u)
+        self.dock.stop("yourdaas-u-frank")
+        self.db.run("INSERT INTO sessions(token,user_id,scope,created_at,expires_at)"
+                    " VALUES ('sess-frank', ?, 'user', 0, ?)", (u["id"], self.db.now() + 600))
+        srv, port = _serve(control.Handler)
+        try:
+            status, body = _req(port, "GET", "/u/frank/api/files",
+                                headers={"Cookie": "yd_session=sess-frank"})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(status, 409)
+        self.assertEqual(json.loads(body)["action"], "start")
+
+
+class AccountTests(_ControlFixture):
+    def setUp(self):
+        super().setUp()
+        self.srv, self.port = _serve(control.Handler)
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        super().tearDown()
+
+    def call(self, method, path, body=None, cookie=None):
+        headers = {"Content-Type": "application/json"}
+        if cookie:
+            headers["Cookie"] = cookie
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request(method, path, body=json.dumps(body) if body is not None else None,
+                         headers=headers)
+            res = conn.getresponse()
+            data = res.read()
+            return res.status, (json.loads(data) if data else {}), res.getheader("Set-Cookie", "")
+        finally:
+            conn.close()
+
+    def register(self, name, password):
+        st, out, _ = self.call("POST", "/c/api/users/register",
+                               {"username": name, "password": password})
+        self.assertEqual(st, 201, out)
+        return out["totp_secret"]
+
+    def login(self, name, password, secret):
+        import totp as ctl_totp
+        st, step1, _ = self.call("POST", "/c/api/session", {"username": name, "password": password})
+        if st != 200:
+            return None
+        st, _out, cookie = self.call("POST", "/c/api/session/totp",
+                                     {"ticket": step1["ticket"], "code": ctl_totp.code(secret)})
+        self.assertEqual(st, 200)
+        return cookie.split(";")[0]
+
+    def test_password_change_signs_out_other_sessions(self):
+        secret = self.register("gina1", "first-pass-123")
+        a = self.login("gina1", "first-pass-123", secret)
+        b = self.login("gina1", "first-pass-123", secret)
+        st, out, _ = self.call("POST", "/c/api/me/password",
+                               {"current_password": "wrong-pass-123", "new_password": "x" * 12}, a)
+        self.assertEqual(st, 401, out)
+        st, out, _ = self.call("POST", "/c/api/me/password",
+                               {"current_password": "first-pass-123", "new_password": "short"}, a)
+        self.assertEqual(st, 400, out)
+        st, out, _ = self.call("POST", "/c/api/me/password",
+                               {"current_password": "first-pass-123", "new_password": "second-pass-456"}, a)
+        self.assertEqual(st, 200, out)
+        self.assertEqual(self.call("GET", "/c/api/me", cookie=a)[0], 200)
+        self.assertEqual(self.call("GET", "/c/api/me", cookie=b)[0], 401)
+        self.assertIsNone(self.login("gina1", "first-pass-123", secret))
+        self.assertIsNotNone(self.login("gina1", "second-pass-456", secret))
+
+    def test_account_deletion_removes_everything(self):
+        import totp as ctl_totp
+        self.register("admin1", "admin-pass-123")
+        secret = self.register("henry", "henry-pass-123")
+        cookie = self.login("henry", "henry-pass-123", secret)
+        uid = self.db.q("SELECT id FROM users WHERE username='henry'", one=True)["id"]
+        self.db.run("INSERT INTO snapshots(owner_id,name,size,created_at,r2) VALUES (?,?,?,?,1)",
+                    (uid, "snap-20260101-000000-aaaaaa", 1, 0))
+        snap_dir = os.path.join(control.CFG["snap_dir"], str(uid))
+        os.makedirs(snap_dir)
+        with open(os.path.join(snap_dir, "snap-20260101-000000-aaaaaa.tgz"), "wb") as fh:
+            fh.write(b"x")
+        s3 = _FakeS3()
+        s3.objects["/bkt/snapshots/%d/snap-20260101-000000-aaaaaa.tgz" % uid] = b"x"
+        s3.configure()
+        try:
+            st, out, _ = self.call("POST", "/c/api/me/delete", {"password": "henry-pass-123",
+                                                                 "code": "000000"}, cookie)
+            self.assertEqual(st, 401, out)
+            self.assertIsNotNone(self.user(uid))
+            st, out, set_cookie = self.call("POST", "/c/api/me/delete", {
+                "password": "henry-pass-123", "code": ctl_totp.code(secret)}, cookie)
+            self.assertEqual(st, 200, out)
+        finally:
+            s3.stop()
+        self.assertIn("Max-Age=0", set_cookie)
+        self.assertIsNone(self.user(uid))
+        for table, col in (("sessions", "user_id"), ("snapshots", "owner_id"), ("audit", "actor_id")):
+            self.assertEqual(self.db.q(f"SELECT * FROM {table} WHERE {col}=?", (uid,)), [], table)
+        self.assertNotIn("yourdaas-u-henry", self.dock.containers)
+        self.assertNotIn("yourdaas-u-henry-home", self.dock.volumes)
+        self.assertNotIn("yourdaas-u-henry-net", self.dock.networks)
+        self.assertFalse(os.path.exists(snap_dir))
+        self.assertEqual(s3.objects, {})
+        self.assertTrue(self.db.q("SELECT * FROM audit WHERE action='account.delete'"
+                                  " AND actor_name='henry'"))
+        self.assertEqual(self.call("GET", "/c/api/me", cookie=cookie)[0], 401)
+
+    def test_only_admin_cannot_leave_users_behind(self):
+        import totp as ctl_totp
+        secret = self.register("admin2", "admin-pass-123")
+        self.register("ivan1", "ivan1-pass-123")
+        cookie = self.login("admin2", "admin-pass-123", secret)
+        st, out, _ = self.call("POST", "/c/api/me/delete", {
+            "password": "admin-pass-123", "code": ctl_totp.code(secret)}, cookie)
+        self.assertEqual(st, 409, out)
+        self.assertIn("yourdaas-u-admin2", self.dock.containers)
+
+
+class HelperCleanupTests(_ControlFixture):
+    def test_leftover_helpers_are_removed(self):
+        now = int(time.time())
+        for name, state, created in (("h-leaked", "created", now - 3600),
+                                     ("h-running", "running", now - 60),
+                                     ("h-fresh", "created", now - 30),
+                                     ("h-stuck", "running", now - 3 * 3600)):
+            self.dock.containers[name] = {"Id": name, "labels": {"yourdaas.helper": "1"},
+                                          "state": state, "created": created, "nets": set(),
+                                          "binds": [], "env": [], "host": {}}
+        self.dock.containers["desktop"] = {"Id": "desktop", "labels": {}, "state": "exited",
+                                           "created": 0, "nets": set(), "binds": [], "env": [],
+                                           "host": {}}
+        control.sweep_helpers()
+        self.assertEqual(sorted(self.dock.containers), ["desktop", "h-fresh", "h-running"])
+
+
+class DiskQuotaTests(_ControlFixture):
+    def test_quota_mode_follows_host_support(self):
+        control.CFG["disk_quota_mb"] = 0
+        self.assertEqual(control.disk_quota_mode(), "off")
+        control.CFG["disk_quota_mb"] = 100
+        self.assertEqual(control.disk_quota_mode(), "soft")
+        u = self.add_user("jack1")
+        control.ensure_desktop(u)
+        self.assertEqual(self.dock.volumes["yourdaas-u-jack1-home"], {})
+        control._quota_mode = None
+        self.dock.quota = True
+        self.assertEqual(control.disk_quota_mode(), "hard")
+        self.assertEqual([v for v in self.dock.volumes if "probe" in v], [])  # probe cleaned up
+        u2 = self.add_user("kate1")
+        control.ensure_desktop(u2)
+        self.assertEqual(self.dock.volumes["yourdaas-u-kate1-home"], {"size": "100M"})
+        env = self.dock.containers["yourdaas-u-kate1"]["env"]
+        self.assertIn(f"YD_HOME_QUOTA_BYTES={100 * 1024 * 1024}", env)
+
+    def test_over_quota_home_cannot_snapshot(self):
+        control.CFG["disk_quota_mb"] = 1
+        u = self.add_user("liam1", container="yourdaas-u-liam1", volume="yourdaas-u-liam1-home",
+                          disk_used_bytes=2 * 1024 * 1024)
+        with self.assertRaises(RuntimeError) as ctx:
+            control.create_snapshot_for(u, "")
+        self.assertIn("quota", str(ctx.exception))
+        self.assertEqual(self.helper_calls, [])
+
+    def test_restore_checks_the_quota_before_wiping(self):
+        cmd = control.restore_command(7, "snap-20260101-120000-abc123")
+        self.assertLess(cmd.index("YD_QUOTA"), cmd.index("find /data -mindepth 1 -delete"))
+        control.CFG["disk_quota_mb"] = 5
+        # soft quota: a home may already be over it; its snapshot must restore
+        self.assertEqual([e for e in control.restore_env() if "YD_QUOTA" in e], [])
+        control._quota_mode = None
+        self.dock.quota = True
+        self.assertIn(f"YD_QUOTA={5 * 1024 * 1024}", control.restore_env())
+
+    def test_disk_sweep_records_usage_and_flags_once(self):
+        control.CFG["disk_quota_mb"] = 1
+        u = self.add_user("mia01", volume="yourdaas-u-mia01-home")
+        self.dock.sizes = {"yourdaas-u-mia01-home": 3 * 1024 * 1024}
+        control.sweep_disk()
+        control.sweep_disk()
+        self.assertEqual(self.user(u["id"])["disk_used_bytes"], 3 * 1024 * 1024)
+        flags = self.db.q("SELECT * FROM audit WHERE action='quota.disk-exceeded'")
+        self.assertEqual(len(flags), 1)
+
+
+class _FakeS3:
+    """S3-compatible object store over HTTP (PUT/GET/DELETE by path)."""
+
+    def __init__(self):
+        store = self.objects = {}
+        self.auth = []
+        outer = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_PUT(self):
+                outer.auth.append(self.headers.get("Authorization", ""))
+                store[self.path] = self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self):
+                outer.auth.append(self.headers.get("Authorization", ""))
+                body = store.get(self.path)
+                if body is None:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                cut = self.path.endswith(".short")
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body) + (10 if cut else 0)))
+                self.end_headers()
+                self.wfile.write(body)
+                if cut:
+                    self.close_connection = True
+
+            def do_DELETE(self):
+                store.pop(self.path, None)
+                self.send_response(204)
+                self.end_headers()
+
+        self.srv, self.port = _serve(H)
+
+    def configure(self):
+        control.CFG.update(r2_endpoint=f"http://127.0.0.1:{self.port}", r2_bucket="bkt",
+                           r2_access_key="AKID", r2_secret_key="secret")
+
+    def stop(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class R2Tests(_ControlFixture):
+    def setUp(self):
+        super().setUp()
+        self.s3 = _FakeS3()
+        self.s3.configure()
+
+    def tearDown(self):
+        self.s3.stop()
+        super().tearDown()
+
+    def test_put_get_delete_roundtrip(self):
+        src = os.path.join(control.CFG["snap_dir"], "blob")
+        with open(src, "wb") as fh:
+            fh.write(b"payload" * 1000)
+        control._s3_put(src, "a/b c.bin")
+        self.assertIn("/bkt/a/b%20c.bin", self.s3.objects)
+        self.assertRegex(self.s3.auth[-1], r"^AWS4-HMAC-SHA256 Credential=AKID/\d{8}/auto/s3/aws4_request, "
+                                           r"SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=[0-9a-f]{64}$")
+        out = os.path.join(control.CFG["snap_dir"], "x", "copy")
+        control._s3_get("a/b c.bin", out)
+        with open(out, "rb") as fh:
+            self.assertEqual(fh.read(), b"payload" * 1000)
+        control._s3_delete("a/b c.bin")
+        with self.assertRaises(FileNotFoundError):
+            control._s3_get("a/b c.bin", out + "2")
+
+    def test_cut_download_leaves_nothing(self):
+        self.s3.objects["/bkt/obj.short"] = b"abc"
+        out = os.path.join(control.CFG["snap_dir"], "obj")
+        with self.assertRaises(Exception):
+            control._s3_get("obj.short", out)
+        self.assertEqual(os.listdir(control.CFG["snap_dir"]), [])
+
+    def test_home_comes_back_from_r2_when_the_volume_is_gone(self):
+        u = self.add_user("nora1")
+        name = "snap-20260101-000000-abcdef"
+        self.db.run("INSERT INTO snapshots(owner_id,name,size,created_at,r2) VALUES (?,?,?,?,1)",
+                    (u["id"], name, 3, 100))
+        self.s3.objects[f"/bkt/snapshots/{u['id']}/{name}.tgz.enc"] = b"enc"
+        self.assertEqual(control.ensure_desktop(u), "running")
+        self.assertTrue(os.path.exists(control._snap_path(u["id"], name, True)))
+        (volume, cmd, _env), = self.helper_calls
+        self.assertEqual(volume, "yourdaas-u-nora1-home")
+        self.assertIn(f"/backup/{u['id']}/{name}", cmd)
+        self.assertTrue(self.db.q("SELECT * FROM audit WHERE action='desktop.recover'"))
+        # an existing home is never "recovered" over
+        control.ensure_desktop(self.user(u["id"]))
+        self.assertEqual(len(self.helper_calls), 1)
+
+    def test_recovery_skips_snapshots_no_longer_in_r2(self):
+        u = self.add_user("nick1")
+        for name, ts in (("snap-20260102-000000-aaaaaa", 200), ("snap-20260101-000000-bbbbbb", 100)):
+            self.db.run("INSERT INTO snapshots(owner_id,name,size,created_at,r2) VALUES (?,?,?,?,1)",
+                        (u["id"], name, 3, ts))
+        # only the older one is still in the bucket (the newest was rotated out)
+        self.s3.objects[f"/bkt/snapshots/{u['id']}/snap-20260101-000000-bbbbbb.tgz"] = b"tgz"
+        self.assertEqual(control.ensure_desktop(u), "running")
+        (_volume, cmd, _env), = self.helper_calls
+        self.assertIn("snap-20260101-000000-bbbbbb", cmd)
+
+    def test_failed_recovery_leaves_no_empty_home(self):
+        u = self.add_user("omar1")
+        name = "snap-20260101-000000-abcdef"
+        self.db.run("INSERT INTO snapshots(owner_id,name,size,created_at,r2) VALUES (?,?,?,?,1)",
+                    (u["id"], name, 3, 100))
+        self.s3.objects[f"/bkt/snapshots/{u['id']}/{name}.tgz"] = b"tgz"
+
+        def broken_helper(*a, **k):
+            raise RuntimeError("helper failed: corrupt archive")
+        control.helper_run_volumes = broken_helper
+        with self.assertRaises(RuntimeError):
+            control.ensure_desktop(u)
+        self.assertNotIn("yourdaas-u-omar1-home", self.dock.volumes)
+        self.assertNotIn("yourdaas-u-omar1", self.dock.containers)
+
+    def test_control_db_backup_and_recovery(self):
+        def openssl_helper(data_volume, cmd, env=None):
+            # stands in for openssl: copy -in to -out (paths under /backup)
+            self.helper_calls.append((data_volume, cmd, env))
+            m = re.search(r"-in /backup/(\S+) -out /backup/(\S+)", cmd)
+            base = control.CFG["snap_dir"]
+            with open(os.path.join(base, m.group(1)), "rb") as src, \
+                    open(os.path.join(base, m.group(2)), "wb") as dst:
+                dst.write(src.read())
+            return ""
+        control.helper_run_volumes = openssl_helper
+        control.CFG["backup_passphrase"] = "pp"
+        self.add_user("paul1")
+        control.backup_control_db()
+        keys = sorted(self.s3.objects)
+        self.assertIn("/bkt/control/control.db.enc", keys)
+        self.assertEqual(len(keys), 2)  # latest + weekday copy
+        self.assertTrue(all(env == ["SNAP_PASS=pp"] for _v, _c, env in self.helper_calls))
+        self.assertEqual(os.listdir(os.path.join(control.CFG["snap_dir"], "_control")), [])
+        target = os.path.join(tempfile.mkdtemp(prefix="yd-new-host-"), "control.db")
+        control.CFG["db"] = target
+        self.assertEqual(control.cli_recover_db(), 0)
+        con = sqlite3.connect(target)
+        self.assertEqual(con.execute("SELECT username FROM users").fetchall(), [("paul1",)])
+        con.close()
+        self.assertEqual(control.cli_recover_db(), 1)  # never overwrites accounts silently
 
 
 if __name__ == "__main__":

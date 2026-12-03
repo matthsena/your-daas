@@ -87,11 +87,18 @@ _MIGRATIONS = (
         ("net_used_bytes", "INTEGER NOT NULL DEFAULT 0"),
         ("net_last_rx", "INTEGER NOT NULL DEFAULT -1"),
         ("net_last_tx", "INTEGER NOT NULL DEFAULT -1"),
+        # Secret the control plane sends to this user's agent (empty for
+        # desktops created before agents checked one).
+        ("agent_token", "TEXT NOT NULL DEFAULT ''"),
+        # Home volume usage from the last disk sweep; -1 = not measured.
+        ("disk_used_bytes", "INTEGER NOT NULL DEFAULT -1"),
     )),
     # 'manual' | 'auto': automatic snapshots rotate among themselves and
     # never evict the ones the user took on purpose.
     ("snapshots", (
         ("kind", "TEXT NOT NULL DEFAULT 'manual'"),
+        # 1 once the tarball is also in R2 (restorable after losing the host).
+        ("r2", "INTEGER NOT NULL DEFAULT 0"),
     )),
 )
 
@@ -116,6 +123,23 @@ def run(sql, args=()):
     with _lock, _db:
         cur = _db.execute(sql, args)
         return cur.lastrowid
+
+
+def run_all(statements):
+    """Several writes in one transaction: all of them or none."""
+    with _lock, _db:
+        for sql, args in statements:
+            _db.execute(sql, args)
+
+
+def backup_to(path: str):
+    """Consistent copy of the live database (SQLite online backup)."""
+    dst = sqlite3.connect(path)
+    try:
+        with _lock:
+            _db.backup(dst)
+    finally:
+        dst.close()
 
 
 def now() -> int:

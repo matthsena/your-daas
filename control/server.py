@@ -6,22 +6,28 @@ session/share auth. stdlib only.
 Routes:
   /c/api/health, /c/api/users/register
   /c/api/session, /c/api/session/totp, /c/api/session/logout
-  /c/api/me, /c/api/heartbeat
+  /c/api/me, /c/api/heartbeat, /c/api/me/password, /c/api/me/delete
   /c/api/session/suspend, /c/api/session/resume, /c/api/session/ensure
   /c/api/snapshots...  /c/api/reset
   /c/api/shares...     /c/api/audit
   /u/<slug>/*  proxied to that user's computer (session owner/admin, or
                ?token= share token; view shares are protocol-enforced)
+
+CLI:  server.py recover-db [--force]   control database back from R2
 """
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import http.client
 import os
 import re
 import secrets
+import shutil
 import socket
+import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -39,7 +45,6 @@ CFG = {
     "port": int(os.environ.get("PORT", "8080")),
     "computer_image": os.environ.get("COMPUTER_IMAGE", "yourdaas/computer:local"),
     "helper_image": os.environ.get("HELPER_IMAGE", "yourdaas/computer:local"),
-    "net": os.environ.get("NET_NAME", "your-daas_default"),
     "snap_volume": os.environ.get("SNAP_VOLUME", "yourdaas-snapshots"),
     "idle_minutes": int(os.environ.get("IDLE_MINUTES", "30")),
     "session_hours": int(os.environ.get("SESSION_HOURS", "24")),
@@ -60,10 +65,29 @@ CFG = {
     "r2_bucket": os.environ.get("R2_BUCKET", ""),
     "r2_access_key": os.environ.get("R2_ACCESS_KEY_ID", ""),
     "r2_secret_key": os.environ.get("R2_SECRET_ACCESS_KEY", ""),
+    "r2_region": os.environ.get("R2_REGION", "auto"),
+    # Encrypted copy of the control database in R2 (needs R2_* and
+    # BACKUP_PASSPHRASE) at this interval; 0 = off.
+    "db_backup_hours": float(os.environ.get("DB_BACKUP_HOURS", "6")),
     # Monthly-ish bandwidth cap per user (MB of container rx+tx); 0 = off.
     "net_quota_mb": int(os.environ.get("USER_NET_MB", "0")),
     # Optional /dev/videoN passed through for the webcam bridge.
     "webcam_device": os.environ.get("WEBCAM_DEVICE", ""),
+    # Every desktop gets its own bridge network, shared only with control:
+    # a /28 of this range, picked by user id.
+    "user_net_pool": os.environ.get("USER_NET_POOL", "10.213.0.0/16"),
+    # A desktop idle this long is stopped (RAM freed; the next visit is a
+    # cold start of a few seconds, open apps are closed). 0 = never.
+    "stop_idle_minutes": int(os.environ.get("STOP_IDLE_MINUTES", "240")),
+    # How long ensure waits for a (re)started desktop's screen.
+    "boot_timeout_sec": int(os.environ.get("BOOT_TIMEOUT_SEC", "45")),
+    # Process/thread cap per desktop (fork bombs); 0 = Docker's default.
+    "pids_limit": int(os.environ.get("USER_PIDS_LIMIT", "4096")),
+    # Home size cap. Hard when the host supports volume quotas (XFS with
+    # project quotas, see deploy/VPS.md), otherwise measured and enforced
+    # on uploads and snapshots only. 0 = off.
+    "disk_quota_mb": int(os.environ.get("USER_DISK_QUOTA_MB") or 0),
+    "disk_sweep_minutes": int(os.environ.get("DISK_SWEEP_MINUTES", "10")),
 }
 
 USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,31}$")
@@ -380,73 +404,340 @@ def _parse_bytes(s: str) -> int:
     return int(s)
 
 
-def _create_computer_container(user, cname, vname):
+# Docker states in which a desktop exists but does not run.
+STOPPED_STATES = {"created", "exited", "dead", "missing"}
+
+AGENT_TOKEN_HEADER = "X-YD-Agent-Token"
+
+# Hash of everything that defines a desktop container (image, env, limits,
+# network): a stopped desktop whose definition changed is recreated.
+SPEC_LABEL = "yourdaas.spec"
+
+_user_locks: dict = {}
+_user_locks_guard = threading.Lock()
+
+
+def user_lock(uid):
+    """Serializes lifecycle changes of one user's desktop (two tabs
+    ensuring at once must not create two networks or containers)."""
+    with _user_locks_guard:
+        return _user_locks.setdefault(uid, threading.RLock())
+
+
+def network_name(username: str) -> str:
+    return f"yourdaas-u-{slug_of(username)}-net"
+
+
+def user_subnet(uid: int) -> str:
+    """User #uid's /28 of USER_NET_POOL. Explicit subnets, because Docker's
+    default address pools run out after about 30 networks."""
+    pool = ipaddress.ip_network(CFG["user_net_pool"], strict=True)
+    if pool.version != 4 or pool.prefixlen > 28:
+        raise RuntimeError("USER_NET_POOL must be an IPv4 range of /28 or larger")
+    count = 1 << (28 - pool.prefixlen)
+    if not 0 < int(uid) < count:
+        raise RuntimeError(f"USER_NET_POOL holds {count - 1} desktops: widen it")
+    return str(ipaddress.ip_network((int(pool.network_address) + int(uid) * 16, 28)))
+
+
+_self_id = None
+
+
+def self_container_id() -> str:
+    """This control container's id ('' when control does not run in a
+    container, as in the tests). Compose names the container's host after
+    its id; CONTROL_CONTAINER overrides when a hostname is set."""
+    global _self_id
+    if _self_id is None:
+        ref = os.environ.get("CONTROL_CONTAINER") or socket.gethostname()
+        info = dock.inspect_container(ref)  # errors propagate: retried next call
+        _self_id = (info or {}).get("Id", "")
+    return _self_id
+
+
+def ensure_network(user) -> str:
+    """The user's private network exists and control is attached to it."""
+    name = network_name(user["username"])
+    net = dock.inspect_network(name)
+    if net is None:
+        try:
+            dock.create_network(name, user_subnet(user["id"]),
+                                {"yourdaas.owner": user["username"], "yourdaas.managed": "1"})
+        except RuntimeError as e:
+            if " 409 " not in str(e):
+                raise
+        net = dock.inspect_network(name) or {}
+    me = self_container_id()
+    if me and me not in (net.get("Containers") or {}):
+        try:
+            dock.connect_network(name, me)
+        except RuntimeError as e:
+            if "already exists" not in str(e):
+                raise
+    return name
+
+
+def isolate(user, cname, info):
+    """The desktop is on its own network and on no other. Desktops used to
+    share the compose network, where any user could reach every other
+    user's file API and VNC relay."""
+    net = ensure_network(user)
+    attached = set(((info or {}).get("NetworkSettings") or {}).get("Networks") or {})
+    if net not in attached:
+        dock.connect_network(net, cname)
+    for other in sorted(attached - {net}):
+        dock.disconnect_network(other, cname)
+
+
+def _container_spec(user, vname):
+    """(env, host_config, devices) of a user's desktop, minus its secret."""
     env = []
     if os.environ.get("TZ"):
         env.append(f"TZ={os.environ['TZ']}")
-    if os.environ.get("USER_DISK_QUOTA_MB"):
-        try:
-            env.append(f"YD_HOME_QUOTA_BYTES={int(os.environ['USER_DISK_QUOTA_MB']) * 1024 * 1024}")
-        except ValueError:
-            pass
+    if CFG["disk_quota_mb"] > 0:
+        env.append(f"YD_HOME_QUOTA_BYTES={CFG['disk_quota_mb'] * 1024 * 1024}")
     devices = None
     if CFG["webcam_device"]:
         devices = [{"PathOnHost": CFG["webcam_device"],
                     "PathInContainer": "/dev/video0", "CgroupPermissions": "rwm"}]
-    host_extra = {}
-    # Optional per-user caps (quotas phase 1): e.g. USER_MEM_LIMIT=4g,
+    host = {
+        "Binds": [f"{vname}:/home/user", "/etc/localtime:/etc/localtime:ro"],
+        # The desktop runs as uid 1000 and needs no privilege: no
+        # capabilities, and setuid binaries cannot gain any.
+        "CapDrop": ["ALL"],
+        "SecurityOpt": ["no-new-privileges:true"],
+    }
+    if CFG["pids_limit"] > 0:
+        host["PidsLimit"] = CFG["pids_limit"]
+    # Optional per-user caps: e.g. USER_MEM_LIMIT=4g,
     # USER_NANO_CPUS=2000000000 (=2 CPUs). Unset = host default (uncapped).
     if os.environ.get("USER_MEM_LIMIT"):
         try:
-            host_extra["Memory"] = _parse_bytes(os.environ["USER_MEM_LIMIT"])
+            host["Memory"] = _parse_bytes(os.environ["USER_MEM_LIMIT"])
         except ValueError:
             pass
     if os.environ.get("USER_NANO_CPUS"):
         try:
-            host_extra["NanoCpus"] = int(os.environ["USER_NANO_CPUS"])
+            host["NanoCpus"] = int(os.environ["USER_NANO_CPUS"])
         except ValueError:
             pass
     if devices:
         # The passed-through node keeps the host's root:video 0660 mode;
         # the desktop runs as uid 1000, so it needs the video group to open it.
-        host_extra["GroupAdd"] = ["video"]
+        host["GroupAdd"] = ["video"]
+    return env, host, devices
+
+
+def spec_hash(user, vname) -> str:
+    env, host, devices = _container_spec(user, vname)
+    image = dock.inspect_image(CFG["computer_image"]) or {}
+    blob = json.dumps({"image": image.get("Id", CFG["computer_image"]), "env": env,
+                       "host": host, "devices": devices,
+                       "net": network_name(user["username"])}, sort_keys=True)
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+def container_outdated(info, user, vname) -> bool:
+    labels = (info.get("Config") or {}).get("Labels") or {}
+    return labels.get(SPEC_LABEL) != spec_hash(user, vname)
+
+
+def _create_computer_container(user, cname, vname):
+    env, host, devices = _container_spec(user, vname)
+    binds = host.pop("Binds")
+    net = ensure_network(user)
+    # Per-desktop secret: the agent refuses requests without it, so nothing
+    # but control can use a desktop's services even if it reached them.
+    token = secrets.token_hex(24)
     dock.create_container(
         cname, CFG["computer_image"],
-        binds=[f"{vname}:/home/user", "/etc/localtime:/etc/localtime:ro"],
-        network=CFG["net"],
-        labels={"yourdaas.owner": user["username"], "yourdaas.managed": "1"},
-        env=env,
-        host_extra=host_extra or None,
+        binds=binds,
+        network=net,
+        labels={"yourdaas.owner": user["username"], "yourdaas.managed": "1",
+                SPEC_LABEL: spec_hash(user, vname)},
+        env=env + [f"YD_AGENT_TOKEN={token}"],
+        host_extra=host,
         devices=devices,
     )
-    db.run("UPDATE users SET container=?, volume=?, state='created' WHERE id=?",
-           (cname, vname, user["id"]))
+    db.run("UPDATE users SET container=?, volume=?, agent_token=?, state='created' WHERE id=?",
+           (cname, vname, token, user["id"]))
 
 
-def ensure_desktop(user):
-    """Idempotent: volume + container exist and are started. Returns state."""
+_quota_mode = None
+
+
+def disk_quota_mode() -> str:
+    """'off' (USER_DISK_QUOTA_MB unset), 'hard' (home volumes are created
+    size-limited: Docker's local driver on XFS with project quotas) or
+    'soft' (no volume quotas on this host: usage is measured, and an
+    over-quota home is refused uploads and snapshots, but writes inside
+    the desktop cannot be stopped)."""
+    global _quota_mode
+    if CFG["disk_quota_mb"] <= 0:
+        return "off"
+    if _quota_mode is None:
+        probe = f"yourdaas-quota-probe-{secrets.token_hex(4)}"
+        try:
+            dock.create_volume(probe, {"size": "16M"})
+        except RuntimeError as e:
+            if "quota" not in str(e).lower():
+                raise  # docker trouble, not an answer: probe again later
+            _quota_mode = "soft"
+            log("disk quota: no volume quota support on this host (XFS with "
+                "project quotas needed); enforcing on uploads and snapshots only")
+        else:
+            _quota_mode = "hard"
+            try:
+                dock.remove_volume(probe)
+            except Exception:
+                pass
+    return _quota_mode
+
+
+def _volume_opts():
+    if disk_quota_mode() == "hard":
+        return {"size": f"{CFG['disk_quota_mb']}M"}
+    return None
+
+
+def disk_over_quota(user) -> bool:
+    quota = CFG["disk_quota_mb"] * 1024 * 1024
+    return quota > 0 and int(user.get("disk_used_bytes", -1) or 0) > quota
+
+
+def ensure_home_volume(user, vname, recover=True) -> bool:
+    """Create the home volume when missing (size-limited when the host can).
+    A user with snapshots but no home lost the volume (a new host after a
+    disaster, or removed by hand): it comes back from the newest snapshot
+    still available, fetched from R2 when not on this host. True if created."""
+    if dock.inspect_volume(vname) is not None:
+        return False
+    dock.create_volume(vname, _volume_opts())
+    if not recover:
+        return True
+    cname = container_name(user["username"])
+    candidates = [s for s in db.q("SELECT * FROM snapshots WHERE owner_id=?"
+                                  " ORDER BY created_at DESC, id DESC", (user["id"],))
+                  if snap_on_disk(user["id"], s["name"]) or (s["r2"] and _r2_configured())]
+    for snap in candidates:
+        try:
+            fetch_snapshot(user["id"], snap["name"])
+            helper_run_volumes(vname, restore_command(user["id"], snap["name"]), env=restore_env())
+        except FileNotFoundError as e:
+            # The index can be older than the bucket (a database backup
+            # taken before this snapshot was rotated out): try the next.
+            log(f"recovery of {user['username']}: {e}")
+            continue
+        except Exception as e:
+            # R2 unreachable, corrupt archive...: booting an empty home now
+            # would let the user write into it, and a later recovery would
+            # wipe that. Retry on the next visit.
+            try:
+                dock.remove_volume(vname)
+            except Exception:
+                pass
+            raise RuntimeError(f"recovering the home from {snap['name']} failed: {e}") from e
+        _system_audit("desktop.recover", f"{cname} <- {snap['name']}")
+        log(f"recovered {user['username']}'s home from {snap['name']}")
+        return True
+    if candidates:
+        _system_audit("desktop.recover-unavailable", cname)
+        log(f"recovery of {user['username']}: no snapshot left to restore; fresh home")
+    return True
+
+
+def stop_desktop(cname, timeout=10):
+    """Stop (RAM freed). A paused container is unpaused first."""
+    try:
+        dock.unpause(cname)
+    except Exception:
+        pass
+    dock.stop(cname, timeout=timeout)
+
+
+def unpause_desktop(user, cname):
+    dock.unpause(cname)
+    db.run("UPDATE users SET state='running', last_beat=? WHERE id=?", (db.now(), user["id"]))
+    # Resuming from the bandwidth cap starts a new metering cycle. Any
+    # other resume (idle/manual suspend) keeps the count: wiping it on
+    # every idle resume meant the cap could never be reached.
+    if net_over_quota(user["net_used_bytes"]):
+        db.run("UPDATE users SET net_used_bytes=0 WHERE id=?", (user["id"],))
+
+
+def agent_headers(user, port) -> dict:
+    headers = {"Host": f"{container_name(user['username'])}:{port}"}
+    if user.get("agent_token"):
+        headers[AGENT_TOKEN_HEADER] = user["agent_token"]
+    return headers
+
+
+def desktop_ready(user) -> bool:
+    """The agent answers and the desktop's VNC server is up."""
+    conn = http.client.HTTPConnection(container_name(user["username"]), UPSTREAM["api"], timeout=2)
+    try:
+        conn.request("GET", "/api/health", headers=agent_headers(user, UPSTREAM["api"]))
+        res = conn.getresponse()
+        data = json.loads(res.read() or b"{}")
+        return res.status == 200 and bool(data.get("vnc", True))
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
+def wait_ready(user, timeout) -> bool:
+    deadline = time.monotonic() + timeout
+    while not desktop_ready(user):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+    return True
+
+
+def ensure_desktop(user, wait=False):
+    """Idempotent: network, home volume and container exist, and the desktop
+    runs (unpaused) on its own network. A stopped desktop whose definition
+    changed (new image, new limits) is recreated: nothing runs in it and
+    its home is a volume. With wait, 'starting' means the screen was not up
+    within BOOT_TIMEOUT_SEC. Returns the state."""
     cname = container_name(user["username"])
     vname = volume_name(user["username"])
-    dock.create_volume(vname)
-    info = dock.inspect_container(cname)
-    if info is None:
-        _create_computer_container(user, cname, vname)
+    with user_lock(user["id"]):
+        ensure_home_volume(user, vname)
         info = dock.inspect_container(cname)
-    state = Docker.state_of(info)
-    if state in ("created", "exited", "unknown", "missing"):
-        try:
+        state = Docker.state_of(info)
+        if info is not None and state in STOPPED_STATES and container_outdated(info, user, vname):
+            dock.remove_container(cname, force=True)
+            info = None
+            log(f"recreating {cname}: definition changed")
+        if info is None:
+            _create_computer_container(user, cname, vname)
+            info = dock.inspect_container(cname)
+            state = Docker.state_of(info)
+        if state == "paused":
+            unpause_desktop(user, cname)
+            state = "running"
+        isolate(user, cname, info)
+        if state not in ("running", "restarting"):
             dock.start(cname)
             state = "running"
-        except Exception:
-            state = "error"
-    elif state == "paused":
-        pass
-    db.run("UPDATE users SET state=?, last_beat=? WHERE id=?", (state, db.now(), user["id"]))
+        db.run("UPDATE users SET container=?, volume=?, state=?, last_beat=? WHERE id=?",
+               (cname, vname, state, db.now(), user["id"]))
+    if wait:
+        fresh = db.q("SELECT * FROM users WHERE id=?", (user["id"],), one=True)
+        if not wait_ready(fresh, CFG["boot_timeout_sec"]):
+            return "starting"
     return state
 
 
 def helper_run_volumes(data_volume, cmd, env=None):
+    """Run cmd in a throwaway root container (no network) with the
+    snapshot volume at /backup and, when given, data_volume at /data."""
     name = f"yourdaas-helper-{int(time.time())}-{secrets.token_hex(4)}"
+    binds = [f"{CFG['snap_volume']}:/backup"]
+    if data_volume:
+        binds.insert(0, f"{data_volume}:/data")
     body = {
         "Image": CFG["helper_image"],
         "Cmd": ["sh", "-c", cmd],
@@ -454,11 +745,19 @@ def helper_run_volumes(data_volume, cmd, env=None):
         "Labels": {"yourdaas.helper": "1"},
         "User": "0:0",
         "HostConfig": {
-            "Binds": [f"{data_volume}:/data", f"{CFG['snap_volume']}:/backup"],
+            "Binds": binds,
             "NetworkMode": "none",
         },
     }
-    cid = dock._req("POST", "/containers/create?name=" + name, body)["Id"]
+    try:
+        cid = dock._req("POST", "/containers/create?name=" + name, body)["Id"]
+    except Exception:
+        # The daemon may have created it and only the answer got lost.
+        try:
+            dock.remove_container(name, force=True)
+        except Exception:
+            pass
+        raise
     try:
         dock._req("POST", f"/containers/{cid}/start")
         res = dock.wait(cid, timeout=600)
@@ -500,7 +799,8 @@ def api_register(handler):
     try:
         state = ensure_desktop(user)
     except Exception as e:
-        state = f"error: {str(e)[:200]}"
+        log(f"register {username}: desktop not created: {e}")
+        state = "error"
     audit(uid, username, "register", username, handler)
     audit(uid, username, "desktop.ensure", container_name(username), handler)
     return send_json(handler, {
@@ -547,8 +847,7 @@ def api_login(handler):
     user = db.q("SELECT * FROM users WHERE username=?", (username,), one=True)
     ok = False
     if user:
-        phash, _ = db.hash_password(password, user["pass_salt"])
-        ok = hmac.compare_digest(phash, user["pass_hash"])
+        ok = password_ok(user, password)
     else:
         db.hash_password(password, _DUMMY_SALT)
     if not ok:
@@ -561,6 +860,11 @@ def api_login(handler):
                (ticket, user["id"], db.now(), db.now() + 300))
         return send_json(handler, {"need_totp": True, "ticket": ticket})
     return _new_user_session(handler, user)
+
+
+def password_ok(user, password: str) -> bool:
+    phash, _ = db.hash_password(password, user["pass_salt"])
+    return hmac.compare_digest(phash, user["pass_hash"])
 
 
 def _new_user_session(handler, user):
@@ -604,15 +908,25 @@ def api_logout(handler):
 
 def user_payload(user):
     state = sync_container_state(user)
-    return {
+    out = {
         "user": {"id": user["id"], "username": user["username"], "is_admin": bool(user["is_admin"])},
         "container": {"name": user["container"], "state": state,
-                      "suspended": state == "paused"},
+                      "suspended": state == "paused",
+                      "stopped": state in STOPPED_STATES},
         "base": f"/u/{slug_of(user['username'])}",
         "idle_minutes": CFG["idle_minutes"],
+        "stop_idle_minutes": CFG["stop_idle_minutes"],
         "net_used_bytes": int(user["net_used_bytes"] or 0),
         "net_quota_mb": CFG["net_quota_mb"],
+        "disk_used_bytes": int(user.get("disk_used_bytes", -1)),
+        "disk_quota_mb": CFG["disk_quota_mb"],
     }
+    if user["is_admin"]:
+        try:
+            out["disk_quota_mode"] = disk_quota_mode()
+        except Exception:
+            out["disk_quota_mode"] = "unknown"
+    return out
 
 
 def require_user(handler):
@@ -644,14 +958,17 @@ STRIP_RESPONSE_HEADERS = {"set-cookie", "server", "date"}
 UPSTREAM_TIMEOUT = 60
 
 
-def forward_headers(handler, host, ws=False):
-    """Client headers safe to send upstream, with Host/X-Forwarded-For set."""
-    drop = STRIP_REQUEST_HEADERS | {"host", "x-forwarded-for"}
+def forward_headers(handler, host, ws=False, token=""):
+    """Client headers safe to send upstream, with Host/X-Forwarded-For and
+    the desktop's agent token set (a client-sent token never passes)."""
+    drop = STRIP_REQUEST_HEADERS | {"host", "x-forwarded-for", AGENT_TOKEN_HEADER.lower()}
     # A WS handshake needs Connection/Upgrade; it never carries a body.
     drop |= {"content-length", "transfer-encoding"} if ws else HOP_HEADERS
     fwd = {k: v for k, v in handler.headers.items() if k.lower() not in drop}
     fwd["Host"] = host
     fwd["X-Forwarded-For"] = client_ip(handler)
+    if token:
+        fwd[AGENT_TOKEN_HEADER] = token
     return fwd
 
 
@@ -736,7 +1053,7 @@ def read_body_spooled(handler, length):
         raise
 
 
-def proxy_http(handler, username, mode, port, upath):
+def proxy_http(handler, username, mode, port, upath, token=""):
     if mode == "view" and handler.command not in ("GET", "HEAD", "OPTIONS"):
         return send_json(handler, {"error": "view-only share"}, 403)
     try:
@@ -756,7 +1073,7 @@ def proxy_http(handler, username, mode, port, upath):
     cname = container_name(username)
     conn = http.client.HTTPConnection(cname, port, timeout=UPSTREAM_TIMEOUT)
     try:
-        fwd = forward_headers(handler, f"{cname}:{port}")
+        fwd = forward_headers(handler, f"{cname}:{port}", token=token)
         if spooled:
             fwd["Content-Length"] = str(length)
             # skip_host: fwd already carries Host (no duplicate header).
@@ -874,7 +1191,7 @@ def encode_ws_frame(opcode: int, payload: bytes, masked: bool) -> bytes:
     return head + key + ws_mask(payload, key)
 
 
-def proxy_ws(handler, username, mode, port, upath):
+def proxy_ws(handler, username, mode, port, upath, token=""):
     """Relay a WebSocket to the user's computer. Full/control traffic is
     copied frame by frame without buffering; view shares go through
     RfbViewFilter and only the display messages it allows are re-framed."""
@@ -884,7 +1201,8 @@ def proxy_ws(handler, username, mode, port, upath):
     except Exception as e:
         return send_json(handler, {"error": f"upstream unreachable ({type(e).__name__})"}, 502)
     lines = [f"GET {upath} HTTP/1.1"]
-    lines += [f"{k}: {v}" for k, v in forward_headers(handler, f"{cname}:{port}", ws=True).items()]
+    lines += [f"{k}: {v}" for k, v in
+              forward_headers(handler, f"{cname}:{port}", ws=True, token=token).items()]
     lines += ["", ""]
     uf = None
     try:
@@ -1062,20 +1380,18 @@ def api_resume(handler):
     if not cname:
         return send_json(handler, {"error": "no desktop yet"}, 409)
     state = sync_container_state(user)
-    if state == "paused":
-        try:
-            dock.unpause(cname)
+    try:
+        if state == "paused":
+            with user_lock(user["id"]):
+                unpause_desktop(user, cname)
             state = "running"
-        except Exception as e:
-            return send_json(handler, {"error": str(e)[:200]}, 502)
-        db.run("UPDATE users SET state='running', last_beat=? WHERE id=?",
-               (db.now(), user["id"]))
-        # Resuming from the bandwidth cap starts a new metering cycle. Any
-        # other resume (idle/manual suspend) keeps the count: wiping it on
-        # every idle resume meant the cap could never be reached.
-        if net_over_quota(user["net_used_bytes"]):
-            db.run("UPDATE users SET net_used_bytes=0 WHERE id=?", (user["id"],))
-        audit(user["id"], user["username"], "desktop.resume", cname, handler)
+        elif state in STOPPED_STATES:
+            state = ensure_desktop(user, wait=True)  # cold start
+        else:
+            return send_json(handler, {"state": state})
+    except Exception as e:
+        return send_json(handler, {"error": str(e)[:200]}, 502)
+    audit(user["id"], user["username"], "desktop.resume", cname, handler)
     return send_json(handler, {"state": state})
 
 
@@ -1084,7 +1400,7 @@ def api_ensure(handler):
     if not user:
         return None
     try:
-        state = ensure_desktop(user)
+        state = ensure_desktop(user, wait=True)
     except Exception as e:
         return send_json(handler, {"error": str(e)[:200]}, 502)
     audit(user["id"], user["username"], "desktop.ensure", user["username"], handler)
@@ -1109,8 +1425,8 @@ def api_snapshots_list(handler):
     user = require_user(handler)
     if not user:
         return None
-    rows = db.q("SELECT id,name,size,created_at,note FROM snapshots WHERE owner_id=? ORDER BY id DESC",
-                (user["id"],))
+    rows = db.q("SELECT id,name,size,created_at,note,kind,r2 FROM snapshots"
+                " WHERE owner_id=? ORDER BY id DESC", (user["id"],))
     return send_json(handler, {"snapshots": rows})
 
 
@@ -1118,14 +1434,24 @@ def _snap_path(uid, name, encrypted):
     return os.path.join(CFG["snap_dir"], str(uid), name + (".tgz.enc" if encrypted else ".tgz"))
 
 
+def snap_on_disk(uid, name) -> bool:
+    return any(os.path.exists(_snap_path(uid, name, enc)) for enc in (True, False))
+
+
+def _snap_key(uid, name, encrypted) -> str:
+    return f"snapshots/{int(uid)}/{name}" + (".tgz.enc" if encrypted else ".tgz")
+
+
 def _r2_configured() -> bool:
     return bool(CFG["r2_endpoint"] and CFG["r2_bucket"]
                 and CFG["r2_access_key"] and CFG["r2_secret_key"])
 
 
-def _s3_put(local_path, key):
-    """Minimal SigV4 PUT to an S3-compatible endpoint (R2). Streams the
-    file with UNSIGNED-PAYLOAD so multi-GB tarballs never enter RAM."""
+def _s3_request(method, key, body_path=None, out_path=None) -> int:
+    """Minimal SigV4 request to an S3-compatible endpoint (R2): PUT streams
+    body_path up, GET streams the object into out_path, DELETE. Signed with
+    UNSIGNED-PAYLOAD so multi-GB tarballs never enter RAM. Returns the HTTP
+    status (404 included); raises on any other failure."""
     ep = urllib.parse.urlparse(CFG["r2_endpoint"])
     host = ep.netloc
     path = "/" + CFG["r2_bucket"] + "/" + urllib.parse.quote(key)
@@ -1138,9 +1464,9 @@ def _s3_put(local_path, key):
         "x-amz-date": amz_date,
     }
     signed = ";".join(sorted(headers))
-    canonical = "PUT\n" + path + "\n\n" + "".join(
+    canonical = method + "\n" + path + "\n\n" + "".join(
         f"{k}:{headers[k]}\n" for k in sorted(headers)) + "\n" + signed + "\nUNSIGNED-PAYLOAD"
-    scope = f"{date_stamp}/auto/s3/aws4_request"
+    scope = f"{date_stamp}/{CFG['r2_region']}/s3/aws4_request"
     to_sign = "AWS4-HMAC-SHA256\n" + amz_date + "\n" + scope + "\n" + \
         hashlib.sha256(canonical.encode()).hexdigest()
 
@@ -1148,25 +1474,102 @@ def _s3_put(local_path, key):
         return hmac.new(key_bytes, msg.encode(), hashlib.sha256).digest()
 
     k = _hmac(("AWS4" + CFG["r2_secret_key"]).encode(), date_stamp)
-    k = _hmac(k, "auto")
+    k = _hmac(k, CFG["r2_region"])
     k = _hmac(k, "s3")
     k = _hmac(k, "aws4_request")
     headers["Authorization"] = (
         f"AWS4-HMAC-SHA256 Credential={CFG['r2_access_key']}/{scope}, "
         f"SignedHeaders={signed}, Signature={hmac.new(k, to_sign.encode(), hashlib.sha256).hexdigest()}"
     )
-    size = os.path.getsize(local_path)
     conn_cls = http.client.HTTPSConnection if ep.scheme == "https" else http.client.HTTPConnection
     conn = conn_cls(host, timeout=120)
     try:
-        with open(local_path, "rb") as f:
-            conn.request("PUT", path, body=f, headers={**headers, "Content-Length": str(size)})
+        if method == "PUT":
+            size = os.path.getsize(body_path)
+            with open(body_path, "rb") as f:
+                conn.request("PUT", path, body=f, headers={**headers, "Content-Length": str(size)})
+                res = conn.getresponse()
+        else:
+            conn.request(method, path, headers=headers)
             res = conn.getresponse()
+        if method == "GET" and res.status == 200:
+            _download(res, out_path)
+        else:
             res.read()
-            if res.status >= 300:
-                raise RuntimeError(f"R2 PUT {res.status}")
+        if res.status >= 300 and res.status != 404:
+            raise RuntimeError(f"R2 {method} {key}: HTTP {res.status}")
+        return res.status
     finally:
         conn.close()
+
+
+def _download(res, out_path):
+    """Stream a response body to out_path, all or nothing."""
+    expected = res.getheader("Content-Length")
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    tmp = f"{out_path}.part-{secrets.token_hex(4)}"
+    try:
+        got = 0
+        with open(tmp, "wb") as f:
+            while True:
+                chunk = res.read(1 << 20)
+                if not chunk:
+                    break
+                f.write(chunk)
+                got += len(chunk)
+        if expected is not None and got != int(expected):
+            raise RuntimeError(f"R2 download cut short ({got} of {expected} bytes)")
+        os.replace(tmp, out_path)
+    except BaseException:
+        _remove_quietly(tmp)
+        raise
+
+
+def _s3_put(local_path, key):
+    _s3_request("PUT", key, body_path=local_path)
+
+
+def _s3_get(key, out_path):
+    if _s3_request("GET", key, out_path=out_path) == 404:
+        raise FileNotFoundError(key)
+
+
+def _s3_delete(key):
+    _s3_request("DELETE", key)
+
+
+def fetch_snapshot(uid, name):
+    """Make a snapshot's tarball available on this host, downloading it from
+    R2 when the host does not have it (a new host after a disaster, or a
+    local copy that was lost)."""
+    if not SNAP_NAME_RE.match(name or ""):
+        raise ValueError("invalid snapshot name")
+    if snap_on_disk(uid, name) or not _r2_configured():
+        return  # without R2, restore_command reports the missing file
+    for enc in (True, False):
+        try:
+            _s3_get(_snap_key(uid, name, enc), _snap_path(uid, name, enc))
+            return
+        except FileNotFoundError:
+            continue
+    raise FileNotFoundError(f"snapshot {name} is neither on this host nor in R2")
+
+
+def _forget_snapshot_files(uid, name):
+    """Delete a snapshot's tarball here and in R2 (best effort, logged)."""
+    if not SNAP_NAME_RE.match(name or ""):
+        return []
+    for enc in (False, True):
+        _remove_quietly(_snap_path(uid, name, enc))
+    failed = []
+    if _r2_configured():
+        for enc in (False, True):
+            try:
+                _s3_delete(_snap_key(uid, name, enc))
+            except Exception as e:
+                failed.append(_snap_key(uid, name, enc))
+                log(f"r2 delete {name} failed: {e}")
+    return failed
 
 
 def create_snapshot_for(user, note, kind="manual"):
@@ -1175,6 +1578,10 @@ def create_snapshot_for(user, note, kind="manual"):
     cname, vname = user["container"], user["volume"]
     if not cname or not vname:
         raise RuntimeError("no desktop yet")
+    if disk_over_quota(user):
+        # Without volume quotas a home can outgrow its cap, and every copy
+        # of it multiplies that on the snapshot disk.
+        raise RuntimeError("home is over its disk quota: free some space before taking a snapshot")
     state = sync_container_state(user)
     was_running = state == "running"
     name = snap_name()
@@ -1212,22 +1619,19 @@ def create_snapshot_for(user, note, kind="manual"):
     sid = db.run("INSERT INTO snapshots(owner_id,name,size,created_at,note,kind) VALUES (?,?,?,?,?,?)",
                  (user["id"], name, size, db.now(), note, kind))
     # Cap stored snapshots per user: disk-fill via snapshot spam.
-    # Delete tarballs too (rows alone wouldn't free disk).
+    # Delete tarballs too (rows alone wouldn't free disk), here and in R2.
     keep = MAX_AUTO_SNAPSHOTS_PER_USER if kind == "auto" else MAX_SNAPSHOTS_PER_USER
     old = db.q("SELECT id, name FROM snapshots WHERE owner_id=? AND kind=?"
                " ORDER BY id DESC LIMIT -1 OFFSET ?", (user["id"], kind, keep))
     for row in old:
-        if SNAP_NAME_RE.match(row["name"] or ""):
-            for enc in (False, True):
-                try:
-                    os.remove(_snap_path(user["id"], row["name"], enc))
-                except OSError:
-                    pass
+        _forget_snapshot_files(user["id"], row["name"])
         db.run("DELETE FROM snapshots WHERE id=?", (row["id"],))
     if _r2_configured():
         try:
-            _s3_put(_snap_path(user["id"], name, encrypted),
-                    f"snapshots/{user['id']}/{name}{ext}")
+            _s3_put(_snap_path(user["id"], name, encrypted), _snap_key(user["id"], name, encrypted))
+            db.run("UPDATE snapshots SET r2=1 WHERE id=?", (sid,))
+            # The database copy in R2 indexes the snapshots: refresh it soon.
+            _db_backup_due.set()
         except Exception as e:
             log(f"r2 upload {name} failed: {e}")
     return sid, name, size
@@ -1235,8 +1639,9 @@ def create_snapshot_for(user, note, kind="manual"):
 
 def restore_command(uid, name) -> str:
     """Shell run by the restore helper. Everything that can fail (missing
-    file, wrong/absent passphrase, corrupt archive) is checked BEFORE the
-    home is wiped: a failed restore must leave the current data intact."""
+    file, wrong/absent passphrase, corrupt archive, a home larger than the
+    disk quota) is checked BEFORE the home is wiped: a failed restore must
+    leave the current data intact."""
     if not SNAP_NAME_RE.match(name or ""):
         raise ValueError("invalid snapshot name")
     src = f"/backup/{int(uid)}/{name}"
@@ -1249,9 +1654,25 @@ def restore_command(uid, name) -> str:
         f"elif [ -f {src}.tgz ]; then arch={src}.tgz; "
         'else echo "snapshot file missing" >&2; exit 1; fi; '
         'tar tzf "$arch" >/dev/null; '
+        'if [ "${YD_QUOTA:-0}" -gt 0 ]; then '
+        "need=$(tar tzvf \"$arch\" | awk '{s+=$3} END {printf \"%d\", s}'); "
+        '[ "$need" -le "$YD_QUOTA" ] || { echo "snapshot holds $need bytes: over the disk quota" >&2; exit 1; }; '
+        "fi; "
         "find /data -mindepth 1 -delete; "
         'tar xzf "$arch" -C /data'
     )
+
+
+def restore_env():
+    env = []
+    if CFG["backup_passphrase"]:
+        env.append(f"SNAP_PASS={CFG['backup_passphrase']}")
+    # Only a size-limited volume can run out of room halfway through the
+    # extraction (after the wipe). Without volume quotas a home may already
+    # be over the cap, and refusing its own snapshot would strand the user.
+    if disk_quota_mode() == "hard":
+        env.append(f"YD_QUOTA={CFG['disk_quota_mb'] * 1024 * 1024}")
+    return env
 
 
 def auto_snapshot_due(last_created_at, now_ts, hours, last_beat=None, idle_sec=0) -> bool:
@@ -1317,24 +1738,24 @@ def api_snapshot_restore(handler, sid):
         return send_json(handler, {"error": "no desktop yet"}, 409)
     try:
         cmd = restore_command(user["id"], snap["name"])
+        fetch_snapshot(user["id"], snap["name"])
     except ValueError as e:
         return send_json(handler, {"error": str(e)}, 400)
+    except Exception as e:
+        return send_json(handler, {"error": str(e)[:200]}, 502)
     try:
-        try:
-            dock.unpause(cname)
-        except Exception:
-            pass
-        dock.stop(cname)
-        try:
-            helper_run_volumes(
-                vname, cmd,
-                env=[f"SNAP_PASS={CFG['backup_passphrase']}"] if CFG["backup_passphrase"] else None,
-            )
-        finally:
-            # Boot the desktop either way: on failure the checks above kept
-            # the old home in place, so the user is not left with nothing.
-            dock.start(cname)
-        db.run("UPDATE users SET state='running', last_beat=? WHERE id=?", (db.now(), user["id"]))
+        with user_lock(user["id"]):
+            try:
+                stop_desktop(cname)
+            except RuntimeError as e:
+                if " 404 " not in str(e):
+                    raise
+            try:
+                helper_run_volumes(vname, cmd, env=restore_env())
+            finally:
+                # Boot the desktop either way: on failure the checks above kept
+                # the old home in place, so the user is not left with nothing.
+                ensure_desktop(user)
     except Exception as e:
         sync_container_state(user)
         return send_json(handler, {"error": str(e)[:200]}, 502)
@@ -1346,35 +1767,126 @@ def api_reset(handler):
     user = require_user(handler)
     if not user:
         return None
-    cname, vname = user["container"], user["volume"]
-    if not cname or not vname:
+    if not user["container"] or not user["volume"]:
         return send_json(handler, {"error": "no desktop yet"}, 409)
+    cname = container_name(user["username"])
+    vname = volume_name(user["username"])
     try:
-        try:
-            dock.unpause(cname)
-        except Exception:
-            pass
-        try:
-            dock.stop(cname)
-        except Exception:
-            pass
-        # A stopped container still holds its volume: recreate both.
-        try:
-            dock.remove_container(cname, force=True)
-        except Exception:
-            pass
-        try:
-            dock.remove_volume(vname)
-        except Exception as e:
-            return send_json(handler, {"error": str(e)[:200]}, 502)
-        dock.create_volume(vname)
-        _create_computer_container(user, cname, vname)
-        dock.start(cname)
-        db.run("UPDATE users SET state='running', last_beat=? WHERE id=?", (db.now(), user["id"]))
+        with user_lock(user["id"]):
+            # A container (even stopped) holds its volume: remove both, then
+            # recreate them; the fresh home must not "recover" a snapshot.
+            try:
+                dock.remove_container(cname, force=True)
+            except RuntimeError as e:
+                if " 404 " not in str(e):
+                    raise
+            try:
+                dock.remove_volume(vname)
+            except RuntimeError as e:
+                if " 404 " not in str(e):
+                    raise
+            ensure_home_volume(user, vname, recover=False)
+            ensure_desktop(user)
     except Exception as e:
         return send_json(handler, {"error": str(e)[:200]}, 502)
     audit(user["id"], user["username"], "desktop.reset", cname, handler)
     return send_json(handler, {"ok": True})
+
+
+# ---------- account: password change, deletion ----------
+
+def api_password(handler):
+    user, sess = current_user(handler)
+    if not user:
+        return send_json(handler, {"error": "login required"}, 401)
+    if rate_limited(handler, "account"):
+        return send_json(handler, {"error": "too many attempts, try again later"}, 429)
+    body = read_json(handler)
+    new = str(body.get("new_password") or "")
+    if len(new) < 8:
+        return send_json(handler, {"error": "new password: min 8 chars"}, 400)
+    if not password_ok(user, str(body.get("current_password") or "")):
+        audit(user["id"], user["username"], "password.change.failed", user["username"], handler)
+        return send_json(handler, {"error": "current password is wrong"}, 401)
+    phash, salt = db.hash_password(new)
+    # Every other session (other browsers, pending TOTP tickets) ends: a
+    # password change is what a user does when they fear someone else got in.
+    db.run_all([
+        ("UPDATE users SET pass_hash=?, pass_salt=? WHERE id=?", (phash, salt, user["id"])),
+        ("DELETE FROM sessions WHERE user_id=? AND token<>?", (user["id"], sess["token"])),
+    ])
+    audit(user["id"], user["username"], "password.change", user["username"], handler)
+    return send_json(handler, {"ok": True})
+
+
+def purge_desktop(user):
+    """Remove a user's desktop, home, network and snapshots, here and in R2.
+    Returns the R2 keys that could not be deleted."""
+    cname = container_name(user["username"])
+    vname = volume_name(user["username"])
+    net = network_name(user["username"])
+    for remove in (lambda: dock.remove_container(cname, force=True),
+                   lambda: dock.remove_volume(vname)):
+        try:
+            remove()
+        except RuntimeError as e:
+            if " 404 " not in str(e):
+                raise
+    me = self_container_id()
+    if me:
+        try:
+            dock.disconnect_network(net, me)
+        except RuntimeError:
+            pass
+    try:
+        dock.remove_network(net)
+    except RuntimeError as e:
+        if " 404 " not in str(e):
+            raise
+    failed = []
+    for snap in db.q("SELECT name FROM snapshots WHERE owner_id=?", (user["id"],)):
+        failed += _forget_snapshot_files(user["id"], snap["name"])
+    shutil.rmtree(os.path.join(CFG["snap_dir"], str(int(user["id"]))), ignore_errors=True)
+    return failed
+
+
+def api_account_delete(handler):
+    user = require_user(handler)
+    if not user:
+        return None
+    if rate_limited(handler, "account"):
+        return send_json(handler, {"error": "too many attempts, try again later"}, 429)
+    body = read_json(handler)
+    if not (password_ok(user, str(body.get("password") or ""))
+            and totp.verify(user["totp_secret"], str(body.get("code") or ""))):
+        audit(user["id"], user["username"], "account.delete.failed", user["username"], handler)
+        return send_json(handler, {"error": "wrong password or code"}, 401)
+    if user["is_admin"] and not db.q(
+            "SELECT id FROM users WHERE is_admin=1 AND id<>?", (user["id"],), one=True) \
+            and db.q("SELECT id FROM users WHERE id<>? LIMIT 1", (user["id"],), one=True):
+        return send_json(handler, {"error": "the only admin cannot delete the account while "
+                                            "other users exist"}, 409)
+    uid, username = user["id"], user["username"]
+    with user_lock(uid):
+        try:
+            leftover = purge_desktop(user)
+        except Exception as e:
+            return send_json(handler, {"error": f"could not remove the desktop: {e}"[:200]}, 502)
+        # Audit rows stay (access logs must be kept), unlinked from the id:
+        # SQLite may hand it to the next account, which must not see them.
+        db.run_all([
+            ("DELETE FROM sessions WHERE user_id=?", (uid,)),
+            ("DELETE FROM shares WHERE owner_id=?", (uid,)),
+            ("DELETE FROM snapshots WHERE owner_id=?", (uid,)),
+            ("UPDATE invites SET created_by=NULL WHERE created_by=?", (uid,)),
+            ("UPDATE audit SET actor_id=NULL WHERE actor_id=?", (uid,)),
+            ("DELETE FROM users WHERE id=?", (uid,)),
+        ])
+    audit(None, username, "account.delete", username, handler)
+    if leftover:
+        _system_audit("account.delete.r2-leftover", f"{username}: {len(leftover)} object(s)")
+        log(f"account {username} deleted; R2 objects left behind: {leftover}")
+    return send_json(handler, {"ok": True}, 200, {"Set-Cookie": _session_cookie("", 0)})
 
 
 def api_shares_list(handler):
@@ -1431,6 +1943,8 @@ def api_share_resolve(handler, token):
     state = sync_container_state(owner)
     if state == "paused":
         return send_json(handler, {"error": "desktop suspended, ask the owner to resume"}, 409)
+    if state in STOPPED_STATES:
+        return send_json(handler, {"error": "desktop is off, ask the owner to open it"}, 409)
     if state != "running":
         return send_json(handler, {"error": f"desktop {state}"}, 409)
     return send_json(handler, {
@@ -1502,6 +2016,10 @@ class Handler(BaseHTTPRequestHandler):
             return api_logout(self)
         if path == "/c/api/me":
             return api_me(self)
+        if path == "/c/api/me/password" and self.command == "POST":
+            return api_password(self)
+        if path == "/c/api/me/delete" and self.command == "POST":
+            return api_account_delete(self)
         if path == "/c/api/heartbeat" and self.command == "POST":
             # drain body if present (beacon may send {})
             try:
@@ -1562,10 +2080,14 @@ class Handler(BaseHTTPRequestHandler):
         is_ws = self.headers.get("Upgrade", "").lower() == "websocket"
         if mode == "view" and not view_allowed(sub, is_ws, self.command):
             return send_json(self, {"error": "view-only share"}, 403)
-        # Suspended desktops fail closed with an actionable error.
+        # Suspended or stopped desktops fail closed with an actionable error.
         owner = db.q("SELECT * FROM users WHERE username=?", (username,), one=True)
-        if owner and sync_container_state(owner) == "paused":
+        state = sync_container_state(owner) if owner else "none"
+        if state == "paused":
             return send_json(self, {"error": "desktop suspended", "action": "resume"}, 409)
+        if state in STOPPED_STATES:
+            return send_json(self, {"error": "desktop is off", "action": "start"}, 409)
+        token = (owner or {}).get("agent_token") or ""
         # Only owner/admin traffic counts as activity: a guest holding a view
         # link open must not keep the owner's container awake (and billable).
         if mode == "full":
@@ -1574,8 +2096,8 @@ class Handler(BaseHTTPRequestHandler):
             # VNC input filtering applies to websockify only; audio PCM
             # frames may start with the same bytes — never filter those.
             return proxy_ws(self, username, mode if sub.startswith("/websockify") else "full",
-                            port, upath)
-        return proxy_http(self, username, mode, port, upath)
+                            port, upath, token)
+        return proxy_http(self, username, mode, port, upath, token)
 
     def send_response(self, code, message=None):
         self._responded = True
@@ -1679,25 +2201,201 @@ def sweep_bandwidth():
             log(f"sweeper: bandwidth {u['username']} failed: {e}")
 
 
-def sweeper():
-    while True:
+def sweep_stop_idle():
+    """Stop desktops idle past STOP_IDLE_MINUTES: a paused desktop keeps its
+    RAM, and RAM is what limits how many users a host carries."""
+    if CFG["stop_idle_minutes"] <= 0:
+        return
+    cutoff = db.now() - CFG["stop_idle_minutes"] * 60
+    for u in db.q("SELECT * FROM users WHERE state IN ('running','paused') AND last_beat < ?",
+                  (cutoff,)):
+        cname = container_name(u["username"])
         try:
-            time.sleep(CFG["sweep_sec"])
-            sweep_idle()
-            if CFG["auto_snapshot_hours"] > 0:
-                sweep_auto_snapshots()
-            if CFG["net_quota_mb"] > 0:
-                sweep_bandwidth()
-            # prune expired tickets/sessions and rate buckets, cap audit table
-            db.run("DELETE FROM sessions WHERE expires_at < ?", (db.now(),))
-            db.run("DELETE FROM audit WHERE id NOT IN "
-                   "(SELECT id FROM audit ORDER BY id DESC LIMIT 20000)")
-            prune_rate_hits()
+            with user_lock(u["id"]):
+                stop_desktop(cname)
+                db.run("UPDATE users SET state='exited' WHERE id=?", (u["id"],))
+            _system_audit("desktop.stop-idle", cname)
+            log(f"sweeper: stopped {u['username']} (idle)")
         except Exception as e:
-            log(f"sweeper error: {e}")
+            sync_container_state(u)
+            log(f"sweeper: stop {u['username']} failed: {e}")
+
+
+def sweep_disk():
+    """Record each home's size (shown to its owner; over the quota blocks
+    uploads and snapshots when the host has no volume quotas)."""
+    sizes = dock.volume_sizes()
+    quota = CFG["disk_quota_mb"] * 1024 * 1024
+    for u in db.q("SELECT * FROM users WHERE volume IS NOT NULL"):
+        used = int(sizes.get(u["volume"], -1))
+        db.run("UPDATE users SET disk_used_bytes=? WHERE id=?", (used, u["id"]))
+        if quota > 0 and used > quota >= int(u["disk_used_bytes"]):
+            _system_audit("quota.disk-exceeded", f"{u['username']}: {used // 1048576} MB")
+            log(f"sweeper: {u['username']} is over the disk quota ({used} bytes)")
+
+
+def backup_control_db():
+    """Encrypted copy of the control database in R2. The homes are there
+    already, but without accounts and the snapshot index a new host could
+    not give them back to anyone."""
+    work = os.path.join(CFG["snap_dir"], "_control")
+    os.makedirs(work, exist_ok=True)
+    plain = os.path.join(work, "control.db")
+    enc = plain + ".enc"
+    try:
+        db.backup_to(plain)
+        helper_run_volumes(
+            None,
+            "openssl enc -aes-256-cbc -salt -pbkdf2 -pass env:SNAP_PASS "
+            "-in /backup/_control/control.db -out /backup/_control/control.db.enc "
+            "&& rm -f /backup/_control/control.db",
+            env=[f"SNAP_PASS={CFG['backup_passphrase']}"],
+        )
+        _s3_put(enc, "control/control.db.enc")
+        # One copy per weekday as well: a corrupted latest copy is not the end.
+        _s3_put(enc, f"control/control-{time.strftime('%a', time.gmtime()).lower()}.db.enc")
+    finally:
+        _remove_quietly(plain)
+        _remove_quietly(enc)
+
+
+# Set when a snapshot reached R2: the sweeper refreshes the database copy
+# on its next pass instead of waiting for DB_BACKUP_HOURS.
+_db_backup_due = threading.Event()
+
+
+def _db_backup_enabled() -> bool:
+    return CFG["db_backup_hours"] > 0 and _r2_configured() and bool(CFG["backup_passphrase"])
+
+
+def sweeper():
+    last_disk = last_db = 0.0
+    while True:
+        time.sleep(CFG["sweep_sec"])
+        now = time.time()
+        jobs = [sweep_idle, sweep_stop_idle]
+        if CFG["auto_snapshot_hours"] > 0:
+            jobs.append(sweep_auto_snapshots)
+        if CFG["net_quota_mb"] > 0:
+            jobs.append(sweep_bandwidth)
+        if CFG["disk_sweep_minutes"] > 0 and now - last_disk >= CFG["disk_sweep_minutes"] * 60:
+            last_disk = now
+            jobs.append(sweep_disk)
+        if _db_backup_enabled() and (_db_backup_due.is_set()
+                                     or now - last_db >= CFG["db_backup_hours"] * 3600):
+            last_db = now
+            _db_backup_due.clear()
+            jobs.append(backup_control_db)
+        jobs += [sweep_helpers, housekeeping]
+        # One failing job (docker hiccup, R2 down) must not skip the others.
+        for job in jobs:
+            try:
+                job()
+            except Exception as e:
+                log(f"sweeper: {job.__name__} failed: {e}")
+
+
+def sweep_helpers():
+    """Helpers remove themselves when done, but one whose create answer was
+    lost, or whose removal failed, would stay forever and pin its volumes.
+    Not running after 10 minutes, or alive after 2 hours (runs are capped
+    at 10 minutes): leftovers."""
+    now = time.time()
+    for c in dock.list_containers("yourdaas.helper=1"):
+        age = now - int(c.get("Created") or now)
+        if (c.get("State") != "running" and age > 600) or age > 7200:
+            try:
+                dock.remove_container(c["Id"], force=True)
+                log(f"sweeper: removed leftover helper {(c.get('Names') or ['?'])[0]}")
+            except Exception as e:
+                log(f"sweeper: helper cleanup failed: {e}")
+
+
+def housekeeping():
+    # prune expired tickets/sessions and rate buckets, cap audit table
+    db.run("DELETE FROM sessions WHERE expires_at < ?", (db.now(),))
+    db.run("DELETE FROM audit WHERE id NOT IN "
+           "(SELECT id FROM audit ORDER BY id DESC LIMIT 20000)")
+    prune_rate_hits()
+
+
+def reconcile_isolation():
+    """Move every existing desktop onto its own network. Also run because
+    control itself is recreated on each deploy, and the new container must
+    rejoin every user network to reach the desktops."""
+    for u in db.q("SELECT * FROM users WHERE container IS NOT NULL"):
+        cname = container_name(u["username"])
+        try:
+            with user_lock(u["id"]):
+                info = dock.inspect_container(cname)
+                if info is not None:
+                    isolate(u, cname, info)
+        except Exception as e:
+            log(f"isolation of {cname} failed: {e}")
+
+
+def cli_recover_db(force=False) -> int:
+    """Bring the control database back from R2 onto a new host. Run with
+    control stopped: docker compose run --rm control python3 /app/server.py
+    recover-db. Homes then come back from their snapshots on each user's
+    first visit (ensure_home_volume)."""
+    if not (_r2_configured() and CFG["backup_passphrase"]):
+        print("recover-db needs R2_* and BACKUP_PASSPHRASE", file=sys.stderr)
+        return 2
+    if os.path.exists(CFG["db"]) and not force:
+        try:
+            con = sqlite3.connect(CFG["db"])
+            accounts = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            con.close()
+        except sqlite3.Error:
+            accounts = 0
+        if accounts:
+            print(f"{CFG['db']} already holds {accounts} account(s); --force overwrites it",
+                  file=sys.stderr)
+            return 1
+    work = os.path.join(CFG["snap_dir"], "_control")
+    os.makedirs(work, exist_ok=True)
+    enc = os.path.join(work, "recover.db.enc")
+    plain = os.path.join(work, "recover.db")
+    try:
+        try:
+            _s3_get("control/control.db.enc", enc)
+        except FileNotFoundError:
+            print("no control/control.db.enc in R2", file=sys.stderr)
+            return 1
+        helper_run_volumes(
+            None,
+            "openssl enc -d -aes-256-cbc -salt -pbkdf2 -pass env:SNAP_PASS "
+            "-in /backup/_control/recover.db.enc -out /backup/_control/recover.db",
+            env=[f"SNAP_PASS={CFG['backup_passphrase']}"],
+        )
+        con = sqlite3.connect(plain)
+        try:
+            check = con.execute("PRAGMA integrity_check").fetchone()[0]
+            accounts = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        finally:
+            con.close()
+        if check != "ok":
+            print(f"downloaded database is damaged: {check}", file=sys.stderr)
+            return 1
+        os.makedirs(os.path.dirname(CFG["db"]) or ".", exist_ok=True)
+        staging = CFG["db"] + ".recovering"
+        shutil.copyfile(plain, staging)
+        os.replace(staging, CFG["db"])
+        print(f"recovered {accounts} account(s) into {CFG['db']}")
+        return 0
+    finally:
+        _remove_quietly(enc)
+        _remove_quietly(plain)
 
 
 def main():
+    args = sys.argv[1:]
+    if args:
+        if args[0] == "recover-db" and set(args[1:]) <= {"--force"}:
+            sys.exit(cli_recover_db(force="--force" in args))
+        print("usage: server.py [recover-db [--force]]", file=sys.stderr)
+        sys.exit(2)
     os.makedirs(os.path.dirname(CFG["db"]) or ".", exist_ok=True)
     os.makedirs(CFG["snap_dir"], exist_ok=True)
     db.init(CFG["db"])
@@ -1705,9 +2403,11 @@ def main():
         dock._req("GET", "/version")
     except Exception as e:
         log(f"WARNING: docker socket unreachable ({e}); lifecycle calls will fail")
+    threading.Thread(target=reconcile_isolation, daemon=True).start()
     threading.Thread(target=sweeper, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", CFG["port"]), Handler)
-    log(f"control on :{CFG['port']} (net={CFG['net']}, idle={CFG['idle_minutes']}m)")
+    log(f"control on :{CFG['port']} (idle: pause {CFG['idle_minutes']}m, "
+        f"stop {CFG['stop_idle_minutes']}m)")
     srv.serve_forever()
 
 

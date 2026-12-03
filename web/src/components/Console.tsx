@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  changePassword,
   createInvite,
   createShare,
   createSnapshot,
+  deleteAccount,
   ensureDesktop,
   fmtSize,
   fmtTime,
@@ -31,10 +33,11 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-export function Console({ me, onChanged, onResumed }: {
+export function Console({ me, onChanged, onResumed, onDeleted }: {
   me: Me;
   onChanged: () => void;
   onResumed: () => void;
+  onDeleted: () => void;
 }) {
   const [status, setStatus] = useState(me);
   const [snaps, setSnaps] = useState<Snapshot[]>([]);
@@ -52,6 +55,13 @@ export function Console({ me, onChanged, onResumed }: {
   const isAdmin = me.user.is_admin;
   const [confirmReset, setConfirmReset] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [pwCurrent, setPwCurrent] = useState("");
+  const [pwNew, setPwNew] = useState("");
+  const [pwRepeat, setPwRepeat] = useState("");
+  const [delOpen, setDelOpen] = useState(false);
+  const [delPassword, setDelPassword] = useState("");
+  const [delCode, setDelCode] = useState("");
+  const [delName, setDelName] = useState("");
 
   const refresh = useCallback(async () => {
     try {
@@ -92,6 +102,9 @@ export function Console({ me, onChanged, onResumed }: {
   };
 
   const suspended = status.container.suspended;
+  const stopped = status.container.stopped;
+  const quotaBytes = status.disk_quota_mb * 1024 * 1024;
+  const overQuota = quotaBytes > 0 && status.disk_used_bytes > quotaBytes;
 
   return (
     <div className="console">
@@ -103,7 +116,25 @@ export function Console({ me, onChanged, onResumed }: {
           State: <strong>{status.container.state || "none"}</strong>
           {suspended && <span className="badge"> suspended — resume to continue</span>}
         </p>
-        <p className="muted">Auto-suspends after {status.idle_minutes} min without input.</p>
+        <p className="muted">
+          Auto-suspends after {status.idle_minutes} min without input
+          {status.stop_idle_minutes > 0 &&
+            `; turns off after ${Math.round(status.stop_idle_minutes / 60 * 10) / 10} h (files kept, open apps close)`}
+          .
+        </p>
+        {status.disk_used_bytes >= 0 && (
+          <p className={overQuota ? "error" : "muted"}>
+            Disk: {fmtSize(status.disk_used_bytes)}
+            {quotaBytes > 0 && ` of ${fmtSize(quotaBytes)}`}
+            {overQuota && " — over the quota: delete files to upload or take snapshots again"}
+          </p>
+        )}
+        {isAdmin && status.disk_quota_mode && status.disk_quota_mode !== "off" && (
+          <p className="muted">
+            Disk quota mode: {status.disk_quota_mode}
+            {status.disk_quota_mode === "soft" && " (host has no volume quotas: writes inside desktops are not capped)"}
+          </p>
+        )}
         {status.net_quota_mb > 0 && (
           <p className="muted">
             Bandwidth: {fmtSize(status.net_used_bytes)} of {status.net_quota_mb} MB
@@ -111,13 +142,13 @@ export function Console({ me, onChanged, onResumed }: {
           </p>
         )}
         <div className="row">
-          {suspended ? (
+          {suspended || stopped ? (
             <button
               type="button"
               disabled={busy}
-              onClick={() => void run(async () => { await resumeDesktop(); onResumed(); }, "Resumed — reconnecting desktop")}
+              onClick={() => void run(async () => { await resumeDesktop(); onResumed(); }, "Started — reconnecting desktop")}
             >
-              Resume
+              {suspended ? "Resume" : "Start"}
             </button>
           ) : (
             <button type="button" disabled={busy} onClick={() => void run(suspendDesktop, "Suspended")}>
@@ -166,7 +197,12 @@ export function Console({ me, onChanged, onResumed }: {
         <ul className="list">
           {snaps.map((s) => (
             <li key={s.id}>
-              <span>{s.name} · {fmtSize(s.size)} · {fmtTime(s.created_at)}{s.note ? ` · ${s.note}` : ""}</span>
+              <span>
+                {s.name} · {fmtSize(s.size)} · {fmtTime(s.created_at)}
+                {s.kind === "auto" ? " · auto" : ""}
+                {s.r2 ? " · off-site copy" : ""}
+                {s.note ? ` · ${s.note}` : ""}
+              </span>
               <button
                 type="button"
                 disabled={busy}
@@ -259,6 +295,70 @@ export function Console({ me, onChanged, onResumed }: {
           </ul>
         </section>
       )}
+
+      <section>
+        <h3>Account</h3>
+        <form
+          className="row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (pwNew !== pwRepeat) {
+              setMsg({ text: "The new passwords do not match", error: true });
+              return;
+            }
+            void run(async () => {
+              await changePassword(pwCurrent, pwNew);
+              setPwCurrent("");
+              setPwNew("");
+              setPwRepeat("");
+            }, "Password changed — other sessions were signed out");
+          }}
+        >
+          <input type="password" autoComplete="current-password" value={pwCurrent}
+            onChange={(e) => setPwCurrent(e.target.value)} placeholder="current password" aria-label="Current password" />
+          <input type="password" autoComplete="new-password" value={pwNew}
+            onChange={(e) => setPwNew(e.target.value)} placeholder="new password (8+)" aria-label="New password" />
+          <input type="password" autoComplete="new-password" value={pwRepeat}
+            onChange={(e) => setPwRepeat(e.target.value)} placeholder="repeat new password" aria-label="Repeat new password" />
+          <button type="submit" disabled={busy || !pwCurrent || pwNew.length < 8}>
+            Change password
+          </button>
+        </form>
+        {delOpen ? (
+          <form
+            className="row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void run(async () => {
+                await deleteAccount(delPassword, delCode);
+                onDeleted();
+              });
+            }}
+          >
+            <p className="error">
+              Deletes your desktop, every file in it and every snapshot, for good.
+              Type your username to confirm.
+            </p>
+            <input value={delName} onChange={(e) => setDelName(e.target.value)}
+              placeholder={status.user.username} aria-label="Username to confirm" />
+            <input type="password" autoComplete="current-password" value={delPassword}
+              onChange={(e) => setDelPassword(e.target.value)} placeholder="password" aria-label="Password" />
+            <input value={delCode} onChange={(e) => setDelCode(e.target.value)} placeholder="6-digit code"
+              aria-label="Authenticator code" inputMode="numeric" autoComplete="one-time-code" />
+            <button type="submit" className="danger"
+              disabled={busy || delName !== status.user.username || !delPassword || delCode.length < 6}>
+              Delete my account
+            </button>
+            <button type="button" onClick={() => setDelOpen(false)}>Cancel</button>
+          </form>
+        ) : (
+          <div className="row">
+            <button type="button" className="danger" disabled={busy} onClick={() => setDelOpen(true)}>
+              Delete account…
+            </button>
+          </div>
+        )}
+      </section>
 
       <section>
         <h3>Activity</h3>
