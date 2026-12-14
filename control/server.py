@@ -1462,7 +1462,8 @@ def _s3_request(method, key, body_path=None, out_path=None) -> int:
     """Minimal SigV4 request to an S3-compatible endpoint (R2): PUT streams
     body_path up, GET streams the object into out_path, DELETE. Signed with
     UNSIGNED-PAYLOAD so multi-GB tarballs never enter RAM. Returns the HTTP
-    status (404 included); raises on any other failure."""
+    status (404 included for GET and DELETE); raises on any other failure.
+    A PUT answered 404 (NoSuchBucket) stored nothing: it raises."""
     ep = urllib.parse.urlparse(CFG["r2_endpoint"])
     host = ep.netloc
     path = "/" + CFG["r2_bucket"] + "/" + urllib.parse.quote(key)
@@ -1507,8 +1508,9 @@ def _s3_request(method, key, body_path=None, out_path=None) -> int:
             _download(res, out_path)
         else:
             res.read()
-        if res.status >= 300 and res.status != 404:
-            raise RuntimeError(f"R2 {method} {key}: HTTP {res.status}")
+        if res.status >= 300 and not (res.status == 404 and method != "PUT"):
+            hint = " (no such bucket?)" if res.status == 404 else ""
+            raise RuntimeError(f"R2 {method} {key}: HTTP {res.status}{hint}")
         return res.status
     finally:
         conn.close()
@@ -2072,8 +2074,9 @@ SETTINGS = {
         "limits", "USER_MEM_LIMIT", "size", "Memory per desktop",
         "Like 4g or 1536m. Empty = no cap.", applies="next_start"),
     "cpus": _setting(
-        "limits", "USER_NANO_CPUS", "float", "CPUs per desktop", "0 = no cap.",
-        applies="next_start", lo=0, hi=512, unit="CPUs"),
+        "limits", "USER_NANO_CPUS", "float", "CPUs per desktop",
+        "At least 0.01 and at most this host's CPU count. 0 = no cap.",
+        applies="next_start", lo=0, hi=512, unit="CPUs", min_on=0.01),
     "pids_limit": _setting(
         "limits", "USER_PIDS_LIMIT", "int", "Processes per desktop",
         "Stops fork bombs; a desktop with a browser open uses a few hundred. 0 = Docker's default.",
@@ -2102,10 +2105,15 @@ SETTINGS = {
         "on a new host needs it. Snapshots taken with an earlier passphrase still restore."),
     "r2_endpoint": _setting(
         "backups", "R2_ENDPOINT", "str", "R2 endpoint",
-        "https://<account id>.r2.cloudflarestorage.com (any S3-compatible endpoint works).",
+        "https://<account id>.r2.cloudflarestorage.com (any S3-compatible endpoint works). "
+        "Changing it, or the bucket, leaves what was uploaded where it was: snapshots taken "
+        "before count as kept on this host only.",
         pattern=r"^(https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?)?$"),
     "r2_bucket": _setting(
-        "backups", "R2_BUCKET", "str", "Bucket", pattern=r"^([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])?$"),
+        "backups", "R2_BUCKET", "str", "Bucket",
+        "Changing it leaves earlier uploads in the old bucket: empty it yourself once the new "
+        "one has fresh snapshots.",
+        pattern=r"^([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])?$"),
     "r2_access_key": _setting(
         "backups", "R2_ACCESS_KEY_ID", "str", "Access key ID", pattern=_PRINTABLE),
     "r2_secret_key": _setting(
@@ -2132,6 +2140,10 @@ MAX_OLD_PASSPHRASES = 10
 
 _settings_lock = threading.Lock()
 
+# Saving any of these refreshes the database copy in R2.
+_DB_BACKUP_KEYS = {"backup_passphrase", "r2_endpoint", "r2_bucket", "r2_access_key",
+                   "r2_secret_key", "r2_region", "db_backup_hours"}
+
 
 def parse_setting(key, raw):
     """The validated value for key, from JSON input. Raises ValueError with
@@ -2157,6 +2169,10 @@ def parse_setting(key, raw):
             raise ValueError(f"must be at most {spec['max']}")
         if spec["min_on"] and 0 < val < spec["min_on"]:
             raise ValueError(f"must be 0 (off) or at least {spec['min_on']}")
+        if key == "cpus" and val > (os.cpu_count() or 1):
+            # Docker refuses it on every start, after the outdated
+            # container is already gone: no desktop would boot.
+            raise ValueError(f"must be at most {os.cpu_count() or 1}, the CPUs this host has")
         return val
     if not isinstance(raw, str):
         raise ValueError("must be text")
@@ -2308,12 +2324,23 @@ def api_settings_save(handler):
             statements.append((upsert, (PASSPHRASE_HISTORY_KEY,
                                         json.dumps(history[:MAX_OLD_PASSPHRASES]), now,
                                         user["username"])))
+        moved = any(k in values and values[k] != CFG[k] for k in ("r2_endpoint", "r2_bucket"))
+        if moved:
+            # What was uploaded stays in the old bucket: recovery and
+            # deletion would look for it in the new one. Later snapshots go
+            # to the new one; earlier ones are now only on this host.
+            statements.append(("UPDATE snapshots SET r2=0 WHERE r2=1", ()))
         db.run_all(statements)
         CFG.update(values)
+    if set(values) & _DB_BACKUP_KEYS:
+        # The copy in R2 must open with the passphrase saved here (the one
+        # recovery is told to use) and be in the bucket saved here.
+        _db_backup_due.set()
     described = [f"{k}=(secret)" if SETTINGS[k]["type"] == "secret" else f"{k}={values[k]}"
                  for k in changes] + [f"{k}=(default)" for k in reset]
     audit(user["id"], user["username"], "settings.change", ", ".join(described)[:500], handler)
-    log(f"settings changed by {user['username']}: {', '.join(sorted(values))}")
+    log(f"settings changed by {user['username']}: {', '.join(sorted(values))}"
+        + ("; snapshots already in R2 are now marked as local only" if moved else ""))
     return send_json(handler, settings_payload())
 
 
@@ -2554,14 +2581,25 @@ def sweep_idle():
             log(f"sweeper: suspend {u['username']} failed: {e}")
 
 
+def idle_freeze_sec():
+    """Seconds after the last input by which an idle desktop is frozen
+    (suspended or stopped), so nothing in its home changes; None if idle
+    desktops keep running. A desktop that is not suspended keeps writing:
+    downloads, syncs, builds."""
+    minutes = [m for m in (CFG["idle_minutes"], CFG["stop_idle_minutes"]) if m > 0]
+    return min(minutes) * 60 + CFG["sweep_sec"] if minutes else None
+
+
 def sweep_auto_snapshots():
+    freeze = idle_freeze_sec()
     for u in db.q("SELECT * FROM users WHERE container IS NOT NULL"):
         try:
             last = db.q("SELECT MAX(created_at) AS m FROM snapshots WHERE owner_id=?",
                         (u["id"],), one=True)
             if auto_snapshot_due(last["m"] if last else None, db.now(),
-                                 CFG["auto_snapshot_hours"], u["last_beat"],
-                                 CFG["idle_minutes"] * 60 + CFG["sweep_sec"]):
+                                 CFG["auto_snapshot_hours"],
+                                 u["last_beat"] if freeze is not None else None,
+                                 freeze or 0):
                 create_snapshot_for(u, "auto", kind="auto")
                 _system_audit("snapshot.auto", container_name(u["username"]))
                 log(f"sweeper: auto-snapshot {u['username']}")
@@ -2661,8 +2699,9 @@ def _backup_control_db():
         _remove_quietly(enc)
 
 
-# Set when a snapshot reached R2: the sweeper refreshes the database copy
-# on its next pass instead of waiting for DB_BACKUP_HOURS.
+# Set when a snapshot reached R2 or the backup settings changed: the sweeper
+# refreshes the database copy on its next pass instead of waiting for
+# DB_BACKUP_HOURS.
 _db_backup_due = threading.Event()
 
 

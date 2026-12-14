@@ -1725,6 +1725,69 @@ class SettingsTests(_HttpFixture):
         self.assertEqual(host["NanoCpus"], 1_500_000_000)
         self.assertEqual(host["PidsLimit"], 512)
 
+    def test_cpus_must_fit_the_host(self):
+        # Docker refuses NanoCpus under 0.01 CPU or above the host's count,
+        # after control has already removed the outdated container.
+        n = os.cpu_count()
+        for bad in (0.005, n + 1):
+            st, out = self.save({"cpus": bad})
+            self.assertEqual((st, out.get("field")), (400, "cpus"), (bad, out))
+        self.assertEqual(self.save({"cpus": n})[0], 200)
+        self.assertEqual(self.save({"cpus": 0})[0], 200)  # no cap
+
+    def test_moving_r2_unmarks_the_snapshots_stored_there(self):
+        s3 = _FakeS3()
+        self.addCleanup(s3.stop)
+        s3.configure()
+        u = self.add_user("bea1")
+        sid = self.db.run("INSERT INTO snapshots(owner_id,name,size,created_at,r2) VALUES (?,?,?,?,1)",
+                          (u["id"], "snap-20260101-000000-abcdef", 3, 100))
+
+        def in_r2():
+            return self.db.q("SELECT r2 FROM snapshots WHERE id=?", (sid,), one=True)["r2"]
+        self.assertEqual(self.save({"r2_bucket": "bkt", "idle_minutes": 5})[0], 200)  # same bucket
+        self.assertEqual(in_r2(), 1)
+        for changes in ({"r2_bucket": "other-bucket"}, {"r2_endpoint": "https://r2.example.com"}):
+            self.db.run("UPDATE snapshots SET r2=1")
+            self.assertEqual(self.save(changes)[0], 200, changes)
+            self.assertEqual(in_r2(), 0, changes)
+
+    def test_backup_settings_refresh_the_database_copy(self):
+        # The copy in R2 must be readable with the passphrase the screen
+        # last saved, and exist in the bucket it last saved.
+        self.addCleanup(control._db_backup_due.clear)
+        control._db_backup_due.clear()
+        self.assertEqual(self.save({"idle_minutes": 5})[0], 200)
+        self.assertFalse(control._db_backup_due.is_set())
+        for changes, reset in (({"backup_passphrase": "fresh-passphrase-1"}, None),
+                               ({"r2_bucket": "other-bucket"}, None),
+                               ({"db_backup_hours": 2}, None),
+                               (None, ["backup_passphrase"])):
+            control._db_backup_due.clear()
+            self.assertEqual(self.save(changes, reset)[0], 200, (changes, reset))
+            self.assertTrue(control._db_backup_due.is_set(), (changes, reset))
+
+    def test_idle_zero_still_snapshots_a_desktop_left_running(self):
+        """IDLE_MINUTES=0 never suspends: after the last input the desktop
+        keeps changing (downloads, syncs) until STOP_IDLE_MINUTES stops it."""
+        control.CFG.update(idle_minutes=0, stop_idle_minutes=240, auto_snapshot_hours=24)
+        left = self.db.now() - 2 * 24 * 3600  # last input, two days ago
+        users = {}
+        for name, snapped_at in (("ida1", left + 600),          # before the stop: due
+                                 ("ivo1", left + 5 * 3600)):    # after the stop: nothing changed
+            u = self.add_user(name)
+            control.ensure_desktop(u)
+            self.db.run("UPDATE users SET last_beat=? WHERE id=?", (left, u["id"]))
+            self.db.run("INSERT INTO snapshots(owner_id,name,size,created_at,kind)"
+                        " VALUES (?,?,?,?,'auto')",
+                        (u["id"], f"snap-20260101-000000-{u['id']:06d}", 3, snapped_at))
+            users[name] = u["id"]
+        control.helper_run_volumes = lambda volume, cmd, env=None: "3"
+        control.sweep_auto_snapshots()
+        counts = {name: self.db.q("SELECT COUNT(*) AS n FROM snapshots WHERE owner_id=?",
+                                  (uid,), one=True)["n"] for name, uid in users.items()}
+        self.assertEqual(counts, {"ida1": 2, "ivo1": 1})
+
     def test_idle_zero_never_suspends(self):
         control.CFG["idle_minutes"] = 0
         u = self.add_user("otto1", container="yourdaas-u-otto1", state="running", last_beat=1)
@@ -1807,6 +1870,7 @@ class _FakeS3:
     def __init__(self):
         store = self.objects = {}
         self.auth = []
+        self.bucket = "bkt"  # any other bucket does not exist
         outer = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -1815,7 +1879,13 @@ class _FakeS3:
 
             def do_PUT(self):
                 outer.auth.append(self.headers.get("Authorization", ""))
-                store[self.path] = self.rfile.read(int(self.headers["Content-Length"]))
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                if not self.path.startswith(f"/{outer.bucket}/"):
+                    self.send_response(404)  # NoSuchBucket
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                store[self.path] = body
                 self.send_response(200)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -1878,6 +1948,22 @@ class R2Tests(_ControlFixture):
         with self.assertRaises(FileNotFoundError):
             control._s3_get("a/b c.bin", out + "2")
 
+    def test_upload_to_a_missing_bucket_fails(self):
+        # R2 answers 404 NoSuchBucket: a backup that never landed must not
+        # count as done (snapshot flagged r2=1, "Back up now" succeeding).
+        control.CFG["r2_bucket"] = "no-such-bucket"
+        src = os.path.join(control.CFG["snap_dir"], "blob")
+        with open(src, "wb") as fh:
+            fh.write(b"payload")
+        with self.assertRaises(RuntimeError):
+            control._s3_put(src, "a.bin")
+        control.helper_run_volumes = self._openssl_helper
+        control.CFG["backup_passphrase"] = "pp"
+        with self.assertRaises(RuntimeError):
+            control.backup_control_db()
+        self.assertIs(control._last_db_backup["ok"], False)
+        self.assertEqual(self.s3.objects, {})
+
     def test_cut_download_leaves_nothing(self):
         self.s3.objects["/bkt/obj.short"] = b"abc"
         out = os.path.join(control.CFG["snap_dir"], "obj")
@@ -1927,17 +2013,18 @@ class R2Tests(_ControlFixture):
         self.assertNotIn("yourdaas-u-omar1-home", self.dock.volumes)
         self.assertNotIn("yourdaas-u-omar1", self.dock.containers)
 
+    def _openssl_helper(self, data_volume, cmd, env=None):
+        # stands in for openssl: copy -in to -out (paths under /backup)
+        self.helper_calls.append((data_volume, cmd, env))
+        m = re.search(r"-in /backup/(\S+) -out /backup/(\S+)", cmd)
+        base = control.CFG["snap_dir"]
+        with open(os.path.join(base, m.group(1)), "rb") as src, \
+                open(os.path.join(base, m.group(2)), "wb") as dst:
+            dst.write(src.read())
+        return ""
+
     def test_control_db_backup_and_recovery(self):
-        def openssl_helper(data_volume, cmd, env=None):
-            # stands in for openssl: copy -in to -out (paths under /backup)
-            self.helper_calls.append((data_volume, cmd, env))
-            m = re.search(r"-in /backup/(\S+) -out /backup/(\S+)", cmd)
-            base = control.CFG["snap_dir"]
-            with open(os.path.join(base, m.group(1)), "rb") as src, \
-                    open(os.path.join(base, m.group(2)), "wb") as dst:
-                dst.write(src.read())
-            return ""
-        control.helper_run_volumes = openssl_helper
+        control.helper_run_volumes = self._openssl_helper
         control.CFG["backup_passphrase"] = "pp"
         self.add_user("paul1")
         control.backup_control_db()

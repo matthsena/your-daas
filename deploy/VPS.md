@@ -62,8 +62,9 @@ snapshot, factory-reset and restore one to move it under the quota.
 
 On the new host, with the same `.env`. Put `R2_*` and `BACKUP_PASSPHRASE`
 in it even if they were set on the Settings screen: the database holding
-them is what is being recovered. Use the current passphrase (the one the
-Settings screen last saved):
+them is what is being recovered. Use the current passphrase and bucket
+(the ones the Settings screen last saved: the copy in R2 is redone with
+them on the sweeper's next pass, `SWEEP_SEC` after saving):
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.prod.yml build
