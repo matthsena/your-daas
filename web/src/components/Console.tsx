@@ -116,12 +116,16 @@ export function Console({ me, onChanged, onResumed, onDeleted }: {
           State: <strong>{status.container.state || "none"}</strong>
           {suspended && <span className="badge"> suspended — resume to continue</span>}
         </p>
-        <p className="muted">
-          Auto-suspends after {status.idle_minutes} min without input
-          {status.stop_idle_minutes > 0 &&
-            `; turns off after ${Math.round(status.stop_idle_minutes / 60 * 10) / 10} h (files kept, open apps close)`}
-          .
-        </p>
+        {(status.idle_minutes > 0 || status.stop_idle_minutes > 0) && (
+          <p className="muted">
+            {[
+              status.idle_minutes > 0 && `Auto-suspends after ${status.idle_minutes} min without input`,
+              status.stop_idle_minutes > 0 &&
+                `turns off after ${Math.round(status.stop_idle_minutes / 60 * 10) / 10} h (files kept, open apps close)`,
+            ].filter(Boolean).join("; ")}
+            .
+          </p>
+        )}
         {status.disk_used_bytes >= 0 && (
           <p className={overQuota ? "error" : "muted"}>
             Disk: {fmtSize(status.disk_used_bytes)}
@@ -270,7 +274,7 @@ export function Console({ me, onChanged, onResumed, onDeleted }: {
           <p className="muted">
             {inviteRequired
               ? "Registration requires a single-use invite code."
-              : "Registration is open; enable REQUIRE_INVITE=1 to gate it with these codes."}
+              : "Registration is open; turn on \"Require an invite\" in Settings to gate it with these codes."}
           </p>
           <div className="row">
             <button

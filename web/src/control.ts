@@ -198,3 +198,74 @@ export function fmtSize(n: number): string {
 export function fmtTime(ts: number): string {
   return new Date(ts * 1000).toLocaleString();
 }
+
+// ---------- admin settings ----------
+
+export type SettingValue = number | string | boolean;
+
+export interface SettingField {
+  key: string;
+  group: string;
+  env: string;
+  type: "bool" | "int" | "float" | "str" | "size" | "secret";
+  label: string;
+  help: string;
+  applies: "now" | "next_start" | "new_sessions";
+  min: number | null;
+  max: number | null;
+  min_on: number | null;
+  unit: string;
+  value: SettingValue | null; // null for secrets: they never leave the server
+  default: SettingValue | null;
+  is_set?: boolean; // secrets
+  default_set?: boolean; // secrets
+  saved: boolean; // overridden on this screen (else the server default)
+  updated_at: number | null;
+  updated_by: string | null;
+}
+
+export interface SettingsPayload {
+  groups: { key: string; label: string }[];
+  fields: SettingField[];
+  server: { label: string; env: string; value: string }[];
+  status: {
+    r2_configured: boolean;
+    db_backup_enabled: boolean;
+    disk_quota_mode: string;
+    last_db_backup: { at: number | null; ok: boolean | null; error: string };
+    old_passphrases: number;
+  };
+}
+
+export class SettingsError extends Error {
+  field?: string;
+  constructor(message: string, field?: string) {
+    super(message);
+    this.field = field;
+  }
+}
+
+export async function getSettings(): Promise<SettingsPayload> {
+  return ctlJson(await fetch("/c/api/settings"));
+}
+
+export async function saveSettings(
+  password: string,
+  changes: Record<string, SettingValue>,
+  reset: string[],
+): Promise<SettingsPayload> {
+  const res = await post("/c/api/settings", { password, changes, reset });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string; field?: string };
+    throw new SettingsError(body.error ?? `HTTP ${res.status}`, body.field);
+  }
+  return res.json() as Promise<SettingsPayload>;
+}
+
+export async function testR2(): Promise<{ ok: boolean; ms: number }> {
+  return ctlJson(await post("/c/api/settings/r2-test"));
+}
+
+export async function backupNow(): Promise<{ ok: boolean; at: number }> {
+  return ctlJson(await post("/c/api/settings/backup-now"));
+}

@@ -61,6 +61,12 @@ def init(path: str):
               created_at INTEGER NOT NULL,
               used_at INTEGER
             );
+            CREATE TABLE IF NOT EXISTS settings(
+              key TEXT PRIMARY KEY,
+              value TEXT NOT NULL,
+              updated_at INTEGER NOT NULL,
+              updated_by TEXT NOT NULL DEFAULT ''
+            );
             CREATE TABLE IF NOT EXISTS audit(
               id INTEGER PRIMARY KEY,
               actor_id INTEGER,

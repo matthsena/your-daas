@@ -1,6 +1,12 @@
 import { useState } from "react";
 import { loginStep1, loginStep2, register } from "../control";
 
+// The setup key (base32, 16+ chars) is easy to paste where the 6-digit
+// code goes: say so instead of burning the sign-in ticket on it.
+function looksLikeSetupKey(s: string): boolean {
+  return s.length >= 16 && /^[A-Z2-7]+=*$/i.test(s) && !/^\d+$/.test(s);
+}
+
 export function Login({ onDone }: { onDone: () => void }) {
   const [mode, setMode] = useState<"login" | "register">("login");
   const [username, setUsername] = useState("");
@@ -12,6 +18,9 @@ export function Login({ onDone }: { onDone: () => void }) {
   const [otpauth, setOtpauth] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const digits = code.replace(/\s+/g, "");
+  const codeOk = /^\d{6}$/.test(digits);
+  const pastedKey = looksLikeSetupKey(digits);
 
   const submitRegister = async () => {
     setError(null);
@@ -42,11 +51,11 @@ export function Login({ onDone }: { onDone: () => void }) {
   };
 
   const submitTotp = async () => {
-    if (!ticket) return;
+    if (!ticket || !codeOk) return;
     setError(null);
     setBusy(true);
     try {
-      await loginStep2(ticket, code);
+      await loginStep2(ticket, digits);
       onDone();
     } catch (e) {
       // The server burns the ticket on any attempt (no TOTP brute force):
@@ -103,17 +112,24 @@ export function Login({ onDone }: { onDone: () => void }) {
         ) : ticket ? (
           <>
             <label className="field">
-              <span>Authenticator code</span>
+              <span>6-digit code from your authenticator app</span>
               <input
                 value={code}
                 onChange={(e) => setCode(e.target.value)}
                 inputMode="numeric"
                 autoComplete="one-time-code"
                 placeholder="123456"
-                onKeyDown={(e) => { if (e.key === "Enter" && code) void submitTotp(); }}
+                onKeyDown={(e) => { if (e.key === "Enter" && codeOk) void submitTotp(); }}
               />
             </label>
-            <button type="button" disabled={busy || !code} onClick={() => void submitTotp()}>
+            {pastedKey && (
+              <p className="error">
+                That is the setup key, not a code. Add it to an authenticator app (Google Authenticator,
+                Aegis, 1Password, Bitwarden…) and type the 6-digit code the app shows; it changes every
+                30 seconds.
+              </p>
+            )}
+            <button type="button" disabled={busy || !codeOk} onClick={() => void submitTotp()}>
               Verify
             </button>
           </>
@@ -141,7 +157,10 @@ export function Login({ onDone }: { onDone: () => void }) {
         {secret && (
           <div className="secret-box">
             <strong>Authenticator setup (shown once)</strong>
-            <p className="muted">Enter this secret in your authenticator app, then sign in:</p>
+            <p className="muted">
+              Add this key to an authenticator app (Google Authenticator, Aegis, 1Password, Bitwarden…).
+              At sign-in, type the 6-digit code the app shows, not this key.
+            </p>
             <code className="secret">{secret}</code>
             <p className="muted tiny">{otpauth}</p>
             <button type="button" onClick={() => { setSecret(null); setOtpauth(null); }}>

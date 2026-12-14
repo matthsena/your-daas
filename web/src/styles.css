@@ -226,3 +226,33 @@ input {
 
 button.active { background: var(--accent); color: #111; border-color: var(--accent); }
 button:disabled { opacity: 0.5; cursor: default; }
+
+/* Admin settings */
+.settings .setting { margin: 0 0 14px; }
+.settings .setting-label { display: block; font-size: 14px; margin-bottom: 4px; }
+.settings .setting input:not([type="checkbox"]) { width: 100%; }
+.settings .setting .row input:not([type="checkbox"]) { flex: 1; width: auto; }
+.settings .setting.invalid input { border-color: #b3261e; }
+.settings .setting p.tiny { margin: 4px 0 0; color: var(--muted); }
+button.link {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--text);
+  text-decoration: underline;
+  font-size: inherit;
+}
+.save-bar {
+  position: sticky;
+  bottom: -16px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin: 0 -16px -16px;
+  padding: 12px 16px;
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+}
+.save-bar p { flex-basis: 100%; margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+.save-bar input { flex: 1; min-width: 10em; }
